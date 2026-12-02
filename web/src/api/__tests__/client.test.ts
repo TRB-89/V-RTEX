@@ -30,14 +30,14 @@ describe('VØRTEX API Client', () => {
       expect(base).toBe(LIVE_PRODUCTION_API_URL);
     });
 
-    it('should override accidental 127.0.0.1 in production build with live production API', () => {
+    it('should honor explicit 127.0.0.1 in production build for local offline GPU presentations', () => {
       const base = getApiBaseUrl('http://127.0.0.1:8000', true);
-      expect(base).toBe(LIVE_PRODUCTION_API_URL);
+      expect(base).toBe('http://127.0.0.1:8000');
     });
 
-    it('should override accidental localhost in production build with live production API', () => {
+    it('should honor explicit localhost in production build for local offline GPU presentations', () => {
       const base = getApiBaseUrl('http://localhost:8000', true);
-      expect(base).toBe(LIVE_PRODUCTION_API_URL);
+      expect(base).toBe('http://localhost:8000');
     });
 
     it('should strip trailing slashes consistently', () => {

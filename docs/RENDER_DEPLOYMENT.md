@@ -63,7 +63,7 @@ If configuring manually in the Render dashboard:
 1. In Render Dashboard, click **New +** > **Web Service**.
 2. Connect your Git repository and select branch `phase-9-ui` (or `main`).
 3. Set the following settings:
-   - **Name**: `vortex-solver-api`
+   - **Name**: `v-rtex`
    - **Region**: Choose the region closest to your users (e.g., Oregon, Ohio, Frankfurt).
    - **Language / Runtime**: **Docker**
    - **Dockerfile Path**: `./Dockerfile`
@@ -87,12 +87,12 @@ If configuring manually in the Render dashboard:
 
 ## 4. Verification and Health Checks
 
-Once deployment completes and the status is **Live**, verify your instance using the following endpoints (replace `https://vortex-solver-api.onrender.com` with your actual Render URL).
+Once deployment completes and the status is **Live**, verify your instance using the following endpoints (replace `https://v-rtex.onrender.com` with your actual Render URL).
 
 ### 1. Basic Health Check
 
 ```bash
-curl -f https://vortex-solver-api.onrender.com/healthz
+curl -f https://v-rtex.onrender.com/healthz
 ```
 
 **Expected JSON Response:**
@@ -117,7 +117,7 @@ Notice `executable_path` points to the Linux binary (`vortex_solver_runner`), an
 Verify that the C++20 engine is reporting accurate non-CUDA capabilities:
 
 ```bash
-curl -s https://vortex-solver-api.onrender.com/api/v1/capabilities
+curl -s https://v-rtex.onrender.com/api/v1/capabilities
 ```
 
 **Expected response indicates:**
@@ -134,7 +134,7 @@ curl -s https://vortex-solver-api.onrender.com/api/v1/capabilities
 Solve a 2-variable, 3-constraint LP ($Z^* = 36$ at $(2, 6)$):
 
 ```bash
-curl -X POST https://vortex-solver-api.onrender.com/api/v1/solve \
+curl -X POST https://v-rtex.onrender.com/api/v1/solve \
   -H "Content-Type: application/json" \
   -d '{
     "solver_type": "LP",
@@ -170,7 +170,7 @@ curl -X POST https://vortex-solver-api.onrender.com/api/v1/solve \
 Solve a 0-1 binary knapsack problem ($Z^* = 90$ with variables $x_1 = 1, x_3 = 1$):
 
 ```bash
-curl -X POST https://vortex-solver-api.onrender.com/api/v1/solve \
+curl -X POST https://v-rtex.onrender.com/api/v1/solve \
   -H "Content-Type: application/json" \
   -d '{
     "solver_type": "MILP",
@@ -212,7 +212,7 @@ curl -X POST https://vortex-solver-api.onrender.com/api/v1/solve \
 Solve a constrained convex quadratic program ($Z^* = -7.25$ at $(1.0, 2.5)$):
 
 ```bash
-curl -X POST https://vortex-solver-api.onrender.com/api/v1/solve \
+curl -X POST https://v-rtex.onrender.com/api/v1/solve \
   -H "Content-Type: application/json" \
   -d '{
     "solver_type": "QP",

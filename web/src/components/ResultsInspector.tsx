@@ -261,12 +261,12 @@ export const ResultsInspector: React.FC<ResultsInspectorProps> = ({
               <Layers className="w-3.5 h-3.5 text-violet-muted mt-0.5 shrink-0" />
               <div>
                 <span className="text-[10px] text-violet-muted block uppercase">
-                  {result.nodes_explored !== undefined ? 'B&B Nodes / Iter' : 'Iterations'}
+                  {result.nodes_explored != null ? 'B&B Nodes / Iter' : 'Iterations'}
                 </span>
                 <span className="font-semibold text-chrome">
-                  {result.iterations !== undefined
+                  {result.iterations != null
                     ? `${result.iterations} iters`
-                    : result.nodes_explored !== undefined
+                    : result.nodes_explored != null
                     ? `${result.nodes_explored} nodes`
                     : 'Not reported'}
                 </span>
@@ -278,9 +278,14 @@ export const ResultsInspector: React.FC<ResultsInspectorProps> = ({
               <Cpu className="w-3.5 h-3.5 text-electric mt-0.5 shrink-0" />
               <div>
                 <span className="text-[10px] text-violet-muted block uppercase">Executed Backend</span>
-                <span className="font-semibold text-electric">
+                <span className="font-semibold text-electric block">
                   {result.device_diagnostics?.executed_backend ?? 'CPU'}
                 </span>
+                {result.device_diagnostics?.requested_backend && (
+                  <span className="text-[10px] text-violet-muted block">
+                    Requested: {result.device_diagnostics.requested_backend}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -290,9 +295,9 @@ export const ResultsInspector: React.FC<ResultsInspectorProps> = ({
               <div>
                 <span className="text-[10px] text-violet-muted block uppercase">Residual Diagnostic</span>
                 <span className="font-semibold text-chrome">
-                  {result.max_primal_residual !== undefined
+                  {result.max_primal_residual != null
                     ? `Primal: ${result.max_primal_residual.toExponential(2)}`
-                    : result.primal_residual !== undefined
+                    : result.primal_residual != null
                     ? `Primal: ${result.primal_residual.toExponential(2)}`
                     : 'Not reported'}
                 </span>
@@ -300,6 +305,28 @@ export const ResultsInspector: React.FC<ResultsInspectorProps> = ({
             </div>
 
           </div>
+
+          {/* Formulation & Matrix Sparsity Strip */}
+          {result.matrix_info && (
+            <div className="px-2.5 py-1.5 bg-obsidian border border-graphite-border rounded-sm flex flex-wrap items-center justify-between gap-2 text-[10px] text-violet-muted">
+              <span>
+                Formulation: <strong className="text-chrome">{result.solver_type}</strong>
+              </span>
+              <span>
+                Dimensions:{' '}
+                <strong className="text-chrome">
+                  {result.matrix_info.rows ?? result.matrix_info.constraints_m ?? constraints.length}×
+                  {result.matrix_info.cols ?? result.matrix_info.constraints_n ?? variables.length}
+                </strong>
+              </span>
+              <span>
+                NNZ: <strong className="text-chrome">{result.matrix_info.nnz}</strong> · Sparsity:{' '}
+                <strong className="text-chrome">
+                  {((1 - (result.matrix_info.density ?? 1)) * 100).toFixed(1)}%
+                </strong>
+              </span>
+            </div>
+          )}
 
           {/* Backend Diagnostics & GPU Fallback Reason */}
           {result.device_diagnostics?.fallback_reason && (

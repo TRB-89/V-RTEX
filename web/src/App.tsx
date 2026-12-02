@@ -1,11 +1,18 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { Navbar } from './components/Navbar';
 import { LandingPage } from './components/LandingPage';
 import { OptimizationWorkspace } from './components/OptimizationWorkspace';
-import { MatrixInspector } from './components/MatrixInspector';
-import { ConvergenceLab } from './components/ConvergenceLab';
-import { GpuPerformanceLab } from './components/GpuPerformanceLab';
 import { ResultsReportModal } from './components/ResultsReportModal';
+
+const MatrixInspector = lazy(() =>
+  import('./components/MatrixInspector').then((m) => ({ default: m.MatrixInspector }))
+);
+const ConvergenceLab = lazy(() =>
+  import('./components/ConvergenceLab').then((m) => ({ default: m.ConvergenceLab }))
+);
+const GpuPerformanceLab = lazy(() =>
+  import('./components/GpuPerformanceLab').then((m) => ({ default: m.GpuPerformanceLab }))
+);
 import type { 
   SolverResult, 
   ProblemPreset, 
@@ -134,27 +141,33 @@ export const App: React.FC = () => {
 
         {activeTab === 'matrix' && (
           <div className="pt-14">
-            <MatrixInspector 
-              activeResult={activeResult} 
-              formulation={problemFormulation}
-            />
+            <Suspense fallback={<div className="p-8 text-xs font-mono text-ash">Loading Matrix Inspector...</div>}>
+              <MatrixInspector 
+                activeResult={activeResult} 
+                formulation={problemFormulation}
+              />
+            </Suspense>
           </div>
         )}
 
         {activeTab === 'convergence' && (
           <div className="pt-14">
-            <ConvergenceLab 
-              activeResult={activeResult} 
-              formulation={problemFormulation}
-              onLaunchSolver={() => setActiveTab('workspace')}
-              reducedMotion={reducedMotion}
-            />
+            <Suspense fallback={<div className="p-8 text-xs font-mono text-ash">Loading Convergence Lab...</div>}>
+              <ConvergenceLab 
+                activeResult={activeResult} 
+                formulation={problemFormulation}
+                onLaunchSolver={() => setActiveTab('workspace')}
+                reducedMotion={reducedMotion}
+              />
+            </Suspense>
           </div>
         )}
 
         {activeTab === 'benchmarks' && (
           <div className="pt-14">
-            <GpuPerformanceLab benchmarkData={benchmarkData} />
+            <Suspense fallback={<div className="p-8 text-xs font-mono text-ash">Loading GPU Performance Lab...</div>}>
+              <GpuPerformanceLab benchmarkData={benchmarkData} />
+            </Suspense>
           </div>
         )}
       </main>

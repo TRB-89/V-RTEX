@@ -97,6 +97,8 @@ else:
     ALLOWED_ORIGINS = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "https://v-rtex-three.vercel.app",
@@ -498,7 +500,15 @@ async def get_capabilities():
                 status_code=500, 
                 detail=f"Capabilities query failed (exit {proc.returncode}): {stderr.decode()}"
             )
-        return json.loads(stdout.decode())
+        caps = json.loads(stdout.decode())
+        # Synchronize reported limits with FastAPI's enforced validation limits
+        native_limits = caps.get("limits", {})
+        caps["limits"] = {
+            "max_variables": min(int(native_limits.get("max_variables", MAX_VARIABLES_LIMIT)), MAX_VARIABLES_LIMIT),
+            "max_constraints": min(int(native_limits.get("max_constraints", MAX_CONSTRAINTS_LIMIT)), MAX_CONSTRAINTS_LIMIT),
+            "max_elements": min(int(native_limits.get("max_elements", MAX_ELEMENTS_LIMIT)), MAX_ELEMENTS_LIMIT),
+        }
+        return caps
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to query engine capabilities: {str(e)}")
 

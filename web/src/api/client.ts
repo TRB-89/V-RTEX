@@ -9,39 +9,42 @@ export const LIVE_PRODUCTION_API_URL = 'https://v-rtex.onrender.com';
 export const LOCAL_DEV_API_URL = 'http://localhost:8000';
 
 /**
- * Normalizes and cleans the base URL from environment configuration.
- * - In production builds, strictly defaults to LIVE_PRODUCTION_API_URL (https://v-rtex.onrender.com).
- * - Never silently falls back to 127.0.0.1 or localhost in production builds.
- * - Allows localhost fallback only for local development.
- * - Supports VITE_API_BASE_URL (standard) and VITE_API_URL (legacy alias).
+ * Normalizes and cleans the base URL from runtime/environment configuration.
+ * - Honors explicit customEnvUrl, runtime localStorage override ('vortex_api_base_url'),
+ *   or VITE_API_BASE_URL / VITE_API_URL in both development and production builds
+ *   (enabling local production-preview & offline GPU presentations).
+ * - When unset in production builds, defaults to LIVE_PRODUCTION_API_URL.
+ * - When unset in development, defaults to LOCAL_DEV_API_URL.
  * - Strips trailing slashes to ensure consistent URL composition.
  */
 export function getApiBaseUrl(
   customEnvUrl?: string,
   forceProduction?: boolean
 ): string {
+  let runtimeOverride: string | undefined;
+  if (customEnvUrl === undefined && typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage?.getItem('vortex_api_base_url');
+      if (stored && stored.trim().length > 0) {
+        runtimeOverride = stored;
+      }
+    } catch {
+      // Ignore storage access errors in restricted contexts
+    }
+  }
+
   const envUrl = customEnvUrl !== undefined
     ? customEnvUrl
-    : (import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL);
+    : (runtimeOverride || import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL);
 
   const isProduction = forceProduction !== undefined
     ? forceProduction
     : Boolean(import.meta.env.PROD || import.meta.env.MODE === 'production');
 
   if (typeof envUrl === 'string' && envUrl.trim().length > 0) {
-    const trimmed = envUrl.trim().replace(/\/+$/, '');
-
-    // In a production build, never allow fallback or configuration pointing to 127.0.0.1 or localhost
-    if (isProduction && (trimmed.includes('127.0.0.1') || trimmed.includes('localhost'))) {
-      console.warn(
-        `[VØRTEX] Localhost URL (${trimmed}) detected in production build. Enforcing production API endpoint: ${LIVE_PRODUCTION_API_URL}`
-      );
-      return LIVE_PRODUCTION_API_URL;
-    }
-    return trimmed;
+    return envUrl.trim().replace(/\/+$/, '');
   }
 
-  // Never silently fall back to 127.0.0.1 or localhost in a production build
   if (isProduction) {
     return LIVE_PRODUCTION_API_URL;
   }
@@ -192,13 +195,46 @@ async function requestWithTimeout(
   }
 }
 
+/**
+ * Retries idempotent GET requests once on transient cold-start/gateway errors (502/503/504).
+ * Never used for POST /api/v1/solve to prevent duplicate solver submissions.
+ */
+async function getWithColdStartRetry(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs = 45000,
+  retries = 1
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await requestWithTimeout(url, { signal }, timeoutMs);
+      if (res.status >= 502 && res.status <= 504 && attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      return res;
+    } catch (err: any) {
+      lastError = err;
+      if (err?.name === 'AbortError' || signal?.aborted || attempt >= retries) {
+        throw err;
+      }
+      if (err instanceof ApiError && err.statusCode && err.statusCode < 500 && err.statusCode !== 0) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  throw lastError;
+}
+
 export class SolverApiClient {
   /**
    * Health check query against GET /api/v1/health
    */
   static async getHealth(signal?: AbortSignal, timeoutMs = 45000): Promise<ApiHealthResponse> {
     const url = buildApiUrl('/api/v1/health');
-    const res = await requestWithTimeout(url, { signal }, timeoutMs);
+    const res = await getWithColdStartRetry(url, signal, timeoutMs, 1);
     if (!res.ok) {
       throw new ApiError(`Health check failed: HTTP ${res.status}`, res.status);
     }
@@ -210,7 +246,7 @@ export class SolverApiClient {
    */
   static async getCapabilities(signal?: AbortSignal, timeoutMs = 45000): Promise<ApiCapabilitiesResponse> {
     const url = buildApiUrl('/api/v1/capabilities');
-    const res = await requestWithTimeout(url, { signal }, timeoutMs);
+    const res = await getWithColdStartRetry(url, signal, timeoutMs, 1);
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
       throw new ApiError(err.detail || 'Failed to query capabilities', res.status);

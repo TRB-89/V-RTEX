@@ -16,6 +16,7 @@ export const ConvexQPSurface3D: React.FC<ConvexQPSurface3DProps> = ({
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [isRotating, setIsRotating] = useState<boolean>(!reducedMotion);
+  const [webglError, setWebglError] = useState<boolean>(false);
 
   const n = formulation?.c?.length ?? 0;
   const isTwoVariableQP = n === 2 && formulation?.solverType === 'QP' && Boolean(formulation?.Q);
@@ -27,6 +28,14 @@ export const ConvexQPSurface3D: React.FC<ConvexQPSurface3DProps> = ({
     const width = container.clientWidth || 600;
     const height = 400;
 
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    } catch {
+      setWebglError(true);
+      return;
+    }
+
     // 1. Scene, Camera, Renderer
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x0C0D13); // Obsidian
@@ -35,7 +44,6 @@ export const ConvexQPSurface3D: React.FC<ConvexQPSurface3DProps> = ({
     camera.position.set(6, 7, 9);
     camera.lookAt(0, 0, 0);
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
     renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     container.appendChild(renderer.domElement);
@@ -175,15 +183,17 @@ export const ConvexQPSurface3D: React.FC<ConvexQPSurface3DProps> = ({
     };
   }, [isTwoVariableQP, formulation, activeResult, isRotating, reducedMotion]);
 
-  if (!isTwoVariableQP) {
+  if (!isTwoVariableQP || webglError) {
     return (
       <div className="p-8 bg-obsidian border border-graphite-border rounded-sm text-center space-y-3 font-mono text-xs">
         <Info className="w-8 h-8 text-violet-muted mx-auto" />
         <span className="font-semibold text-chrome text-sm block">
-          3D Quadratic Surface Visualization Unavailable
+          {webglError ? '3D WebGL Context Unavailable' : '3D Quadratic Surface Visualization Unavailable'}
         </span>
         <p className="text-violet-muted max-w-md mx-auto leading-relaxed">
-          3D objective surfaces are mathematically defined for two-variable Quadratic Programs ($n = 2$ with active $Q$ Hessian). Switch to a 2-variable QP model (such as the Constrained Portfolio QP preset) to inspect the 3D paraboloid.
+          {webglError
+            ? 'WebGL hardware acceleration is unavailable in this browser context. Analytical QP solution metrics and convergence plots remain active.'
+            : '3D objective surfaces are mathematically defined for two-variable Quadratic Programs ($n = 2$ with active $Q$ Hessian). Switch to a 2-variable QP model (such as the Constrained Portfolio QP preset) to inspect the 3D paraboloid.'}
         </p>
       </div>
     );

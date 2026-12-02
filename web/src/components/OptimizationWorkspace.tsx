@@ -354,6 +354,7 @@ export const OptimizationWorkspace: React.FC<WorkspaceProps> = ({
 
   // Run Solver Execution
   const handleSolve = async () => {
+    if (isSolving) return;
     if (validationErrors.length > 0) {
       setExecutionError(validationErrors[0]);
       return;

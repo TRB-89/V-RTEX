@@ -1,6 +1,7 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
+import { WebGLErrorBoundary } from './WebGLErrorBoundary';
 
 interface VortexSculptureProps {
   reducedMotion?: boolean;
@@ -172,53 +173,62 @@ export const HeroVortex3D: React.FC<VortexSculptureProps> = ({ reducedMotion }) 
     }
   }, []);
 
-  if (!hasWebGL) {
-    return (
-      <div className="w-full h-full flex items-center justify-center">
-        <div className="w-64 h-64 rounded-full border border-steel/30 flex items-center justify-center text-ash text-xs font-mono">
+  const fallbackView = (
+    <div className="w-full h-full flex items-center justify-center min-h-[340px]">
+      <div className="w-64 h-64 rounded-full border border-steel/30 bg-obsidian-surface/60 flex flex-col items-center justify-center text-ash text-xs font-mono text-center px-4 gap-2">
+        <span className="text-chrome tracking-widest uppercase text-[11px]">
           [GPU SCULPTURE STANDBY]
-        </div>
+        </span>
+        <span className="text-[10px] text-violet-muted">
+          WebGL context unavailable
+        </span>
       </div>
-    );
+    </div>
+  );
+
+  if (!hasWebGL) {
+    return fallbackView;
   }
 
   return (
-    <div className="w-full h-full relative select-none" style={{ minHeight: '340px' }}>
-      <Canvas
-        camera={{ position: [0, 0, 7.6], fov: 38 }}
-        gl={{
-          antialias: true,
-          alpha: true,
-          powerPreference: 'high-performance',
-          toneMapping: THREE.ACESFilmicToneMapping,
-          toneMappingExposure: 1.15,
-        }}
-        dpr={[1, 1.75]}
-      >
-        <ResponsiveCameraController />
+    <WebGLErrorBoundary fallback={fallbackView}>
+      <div className="w-full h-full relative select-none" style={{ minHeight: '340px' }}>
+        <Canvas
+          camera={{ position: [0, 0, 7.6], fov: 38 }}
+          gl={{
+            antialias: true,
+            alpha: true,
+            powerPreference: 'high-performance',
+            toneMapping: THREE.ACESFilmicToneMapping,
+            toneMappingExposure: 1.15,
+          }}
+          dpr={[1, 1.75]}
+        >
+          <ResponsiveCameraController />
 
-        {/* Studio Lighting Rig tailored for Black Chrome Reflections */}
-        {/* 1. Neutral Ambient Lighting ensures dark metallic surfaces never vanish into the background */}
-        <ambientLight intensity={1.05} color="#D0D2D8" />
+          {/* Studio Lighting Rig tailored for Black Chrome Reflections */}
+          {/* 1. Neutral Ambient Lighting ensures dark metallic surfaces never vanish into the background */}
+          <ambientLight intensity={1.05} color="#D0D2D8" />
 
-        {/* 2. Key Daylight Highlight (Top Front-Right) */}
-        <directionalLight position={[6, 9, 7]} intensity={2.6} color="#FFFFFF" />
+          {/* 2. Key Daylight Highlight (Top Front-Right) */}
+          <directionalLight position={[6, 9, 7]} intensity={2.6} color="#FFFFFF" />
 
-        {/* 3. Opposite Silver Rim Light (Back-Left) for Silhouette Separation */}
-        <directionalLight position={[-7, -4, -6]} intensity={2.2} color="#E7E8EA" />
+          {/* 3. Opposite Silver Rim Light (Back-Left) for Silhouette Separation */}
+          <directionalLight position={[-7, -4, -6]} intensity={2.2} color="#E7E8EA" />
 
-        {/* 4. Bottom Ground Fill (Soft Architectural Bounce) */}
-        <directionalLight position={[0, -6, 4]} intensity={0.9} color="#48494D" />
+          {/* 4. Bottom Ground Fill (Soft Architectural Bounce) */}
+          <directionalLight position={[0, -6, 4]} intensity={0.9} color="#48494D" />
 
-        {/* 5. Subtle High-Contrast Lateral Edge Rim */}
-        <pointLight position={[-4, 5, 2]} intensity={1.2} color="#F4F5F7" distance={15} />
+          {/* 5. Subtle High-Contrast Lateral Edge Rim */}
+          <pointLight position={[-4, 5, 2]} intensity={1.2} color="#F4F5F7" distance={15} />
 
-        {/* 6. Restrained Electric Blue Accent Spot */}
-        <pointLight position={[4, -4, 2]} intensity={0.9} color="#2514ED" distance={10} />
+          {/* 6. Restrained Electric Blue Accent Spot */}
+          <pointLight position={[4, -4, 2]} intensity={0.9} color="#2514ED" distance={10} />
 
-        <GeometricSingularity reducedMotion={reducedMotion} />
-      </Canvas>
-    </div>
+          <GeometricSingularity reducedMotion={reducedMotion} />
+        </Canvas>
+      </div>
+    </WebGLErrorBoundary>
   );
 };
 

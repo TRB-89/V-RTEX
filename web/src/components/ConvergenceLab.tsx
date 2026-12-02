@@ -154,9 +154,9 @@ export const ConvergenceLab: React.FC<ConvergenceLabProps> = ({
             <div className="p-4 bg-obsidian-surface border border-graphite-border rounded-sm">
               <span className="text-[10px] text-violet-muted uppercase block">Primal Residual</span>
               <span className="text-xl font-bold text-emerald-400 mt-1 block">
-                {activeResult.primal_residual !== undefined
+                {activeResult.primal_residual != null
                   ? activeResult.primal_residual.toExponential(2)
-                  : (activeResult.max_primal_residual !== undefined
+                  : (activeResult.max_primal_residual != null
                       ? activeResult.max_primal_residual.toExponential(2)
                       : '0.00')}
               </span>
@@ -166,9 +166,9 @@ export const ConvergenceLab: React.FC<ConvergenceLabProps> = ({
             <div className="p-4 bg-obsidian-surface border border-graphite-border rounded-sm">
               <span className="text-[10px] text-violet-muted uppercase block">Dual Residual</span>
               <span className="text-xl font-bold text-chrome mt-1 block">
-                {activeResult.dual_residual !== undefined
+                {activeResult.dual_residual != null
                   ? activeResult.dual_residual.toExponential(2)
-                  : (activeResult.max_dual_residual !== undefined
+                  : (activeResult.max_dual_residual != null
                       ? activeResult.max_dual_residual.toExponential(2)
                       : '0.00')}
               </span>
@@ -180,9 +180,9 @@ export const ConvergenceLab: React.FC<ConvergenceLabProps> = ({
                 {isQP ? 'Complementarity Duality Gap' : (isMILP ? 'Optimality Gap' : 'Basis Condition Ratio')}
               </span>
               <span className="text-xl font-bold text-electric mt-1 block">
-                {isQP && (activeResult.duality_gap ? activeResult.duality_gap.toExponential(2) : '< 10⁻⁷')}
-                {isMILP && (activeResult.relative_gap !== undefined ? `${(activeResult.relative_gap * 100).toFixed(2)}%` : '0.00%')}
-                {isLP && (activeResult.basis_condition ? activeResult.basis_condition.toFixed(4) : '1.0000')}
+                {isQP && (activeResult.duality_gap != null ? activeResult.duality_gap.toExponential(2) : '< 10⁻⁷')}
+                {isMILP && (activeResult.relative_gap != null ? `${(activeResult.relative_gap * 100).toFixed(2)}%` : '0.00%')}
+                {isLP && (activeResult.basis_condition != null ? activeResult.basis_condition.toFixed(4) : '1.0000')}
               </span>
               <span className="text-[10px] text-violet-dim">
                 {isQP && 'sᵀλ / max(1, m)'}
@@ -376,7 +376,7 @@ export const ConvergenceLab: React.FC<ConvergenceLabProps> = ({
                     <div className="p-3 bg-obsidian border border-graphite-border rounded-sm">
                       <span className="text-[10px] text-violet-muted block">MAX PRIMAL RESIDUAL</span>
                       <span className="text-chrome font-bold text-base mt-0.5 block">
-                        {activeResult.max_primal_residual !== undefined ? activeResult.max_primal_residual.toExponential(3) : '0.000e+00'}
+                        {activeResult.max_primal_residual != null ? activeResult.max_primal_residual.toExponential(3) : '0.000e+00'}
                       </span>
                       <span className="text-[10px] text-violet-dim">||B · x_B - b||_inf</span>
                     </div>
@@ -384,7 +384,7 @@ export const ConvergenceLab: React.FC<ConvergenceLabProps> = ({
                     <div className="p-3 bg-obsidian border border-graphite-border rounded-sm">
                       <span className="text-[10px] text-violet-muted block">MAX DUAL RESIDUAL</span>
                       <span className="text-chrome font-bold text-base mt-0.5 block">
-                        {activeResult.max_dual_residual !== undefined ? activeResult.max_dual_residual.toExponential(3) : '0.000e+00'}
+                        {activeResult.max_dual_residual != null ? activeResult.max_dual_residual.toExponential(3) : '0.000e+00'}
                       </span>
                       <span className="text-[10px] text-violet-dim">||Bᵀ · π - c_B||_inf</span>
                     </div>
@@ -392,7 +392,7 @@ export const ConvergenceLab: React.FC<ConvergenceLabProps> = ({
                     <div className="p-3 bg-obsidian border border-graphite-border rounded-sm">
                       <span className="text-[10px] text-violet-muted block">BASIS CONDITION RATIO</span>
                       <span className="text-chrome font-bold text-base mt-0.5 block">
-                        {activeResult.basis_condition ? activeResult.basis_condition.toFixed(4) : '1.0000'}
+                        {activeResult.basis_condition != null ? activeResult.basis_condition.toFixed(4) : '1.0000'}
                       </span>
                       <span className="text-[10px] text-violet-dim">min(|U_ii|) / max(|U_ii|)</span>
                     </div>

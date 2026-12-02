@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: vortex-solver-api
+    name: v-rtex
     runtime: docker
     plan: free
     region: oregon
