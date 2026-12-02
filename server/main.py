@@ -101,6 +101,7 @@ else:
         "http://127.0.0.1:4173",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "https://vortex-eta-wheat.vercel.app",
         "https://v-rtex-three.vercel.app",
     ]
     ALLOW_CREDENTIALS = True
