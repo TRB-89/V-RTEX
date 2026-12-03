@@ -1,5 +1,9 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { detectXRCapabilities, evaluateQuadraticObjective } from '../xrCapabilities';
+import {
+  detectXRCapabilities,
+  detectWebcamARAvailability,
+  evaluateQuadraticObjective,
+} from '../xrCapabilities';
 
 describe('VØRTEX WebXR Capability Detection', () => {
   const originalXr = Object.getOwnPropertyDescriptor(navigator, 'xr');
@@ -78,5 +82,26 @@ describe('VØRTEX WebXR Capability Detection', () => {
     ];
     const c = [-2.0, -5.0];
     expect(evaluateQuadraticObjective(Q, c, 1.0, 2.5)).toBeCloseTo(-7.25, 8);
+  });
+
+  it('detects webcam AR availability via navigator.mediaDevices.getUserMedia', () => {
+    const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: { getUserMedia: async () => ({}) },
+      configurable: true,
+    });
+    expect(detectWebcamARAvailability()).toBe(true);
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: undefined,
+      configurable: true,
+    });
+    expect(detectWebcamARAvailability()).toBe(false);
+
+    if (originalMediaDevices) {
+      Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
+    } else {
+      delete (navigator as any).mediaDevices;
+    }
   });
 });

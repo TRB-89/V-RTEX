@@ -9,8 +9,21 @@ export interface XRCapabilityReport {
   navigatorXrAvailable: boolean;
   arSupported: boolean;
   vrSupported: boolean;
+  webcamArSupported: boolean;
   status: XRCapabilityStatus;
   reason?: string;
+}
+
+/**
+ * Checks whether standard browser webcam capture (getUserMedia) is available
+ * for marker-based AR fallback on laptops/desktops without WebXR.
+ */
+export function detectWebcamARAvailability(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.mediaDevices !== 'undefined' &&
+    typeof navigator.mediaDevices.getUserMedia === 'function'
+  );
 }
 
 /**
@@ -18,11 +31,14 @@ export interface XRCapabilityReport {
  * Never fabricates XR support on unsupported desktop browsers.
  */
 export async function detectXRCapabilities(): Promise<XRCapabilityReport> {
+  const webcamArSupported = detectWebcamARAvailability();
+
   if (typeof navigator === 'undefined' || !('xr' in navigator) || !navigator.xr) {
     return {
       navigatorXrAvailable: false,
       arSupported: false,
       vrSupported: false,
+      webcamArSupported,
       status: 'xr_unavailable',
       reason: 'WebXR API (navigator.xr) is not available in this browser.',
     };
@@ -57,6 +73,7 @@ export async function detectXRCapabilities(): Promise<XRCapabilityReport> {
     navigatorXrAvailable: true,
     arSupported,
     vrSupported,
+    webcamArSupported,
     status,
     reason:
       status === 'xr_unavailable'

@@ -9,11 +9,13 @@ import {
   XRDomOverlay,
 } from '@react-three/xr';
 import * as THREE from 'three';
-import { Eye, RotateCcw, Smartphone, Glasses, AlertCircle, CheckCircle2, LogOut } from 'lucide-react';
+import { Eye, RotateCcw, Smartphone, Glasses, AlertCircle, CheckCircle2, LogOut, Camera } from 'lucide-react';
 import type { ProblemFormulation, SolverResult } from '../types/solver';
 import { WebGLErrorBoundary } from './WebGLErrorBoundary';
+import { WebcamARView } from './WebcamARView';
 import {
   detectXRCapabilities,
+  detectWebcamARAvailability,
   evaluateQuadraticObjective,
   type XRCapabilityReport,
   type QPSurfaceParams,
@@ -255,8 +257,10 @@ export const XRLab: React.FC<XRLabProps> = ({
     navigatorXrAvailable: false,
     arSupported: false,
     vrSupported: false,
+    webcamArSupported: detectWebcamARAvailability(),
     status: 'checking',
   });
+  const [viewMode, setViewMode] = useState<'spatial' | 'webcam'>('spatial');
   const [sessionMode, setSessionMode] = useState<XRSessionMode | null>(null);
   const [placedPosition, setPlacedPosition] = useState<[number, number, number] | null>(null);
   const [xrError, setXrError] = useState<string | null>(null);
@@ -402,6 +406,16 @@ export const XRLab: React.FC<XRLabProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           {statusBadge()}
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 border text-[11px] font-mono uppercase tracking-wider ${
+              xrReport.webcamArSupported
+                ? 'bg-emerald-950/60 border-emerald-700 text-emerald-300'
+                : 'bg-amber-950/40 border-amber-800/70 text-amber-300'
+            }`}
+          >
+            <Camera className="w-3.5 h-3.5" />
+            {xrReport.webcamArSupported ? 'Webcam AR Available' : 'Webcam AR Unavailable'}
+          </span>
         </div>
       </div>
 
@@ -409,7 +423,10 @@ export const XRLab: React.FC<XRLabProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-obsidian-surface border border-graphite-border rounded-sm">
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={handleEnterAR}
+            onClick={() => {
+              setViewMode('spatial');
+              handleEnterAR();
+            }}
             disabled={!xrReport.arSupported || isSessionActive}
             className="px-4 py-2 bg-electric hover:bg-electric-glow disabled:opacity-40 disabled:cursor-not-allowed text-white font-mono text-xs uppercase tracking-wider rounded-sm flex items-center gap-2 transition-colors"
           >
@@ -418,12 +435,31 @@ export const XRLab: React.FC<XRLabProps> = ({
           </button>
 
           <button
-            onClick={handleEnterVR}
+            onClick={() => {
+              setViewMode('spatial');
+              handleEnterVR();
+            }}
             disabled={!xrReport.vrSupported || isSessionActive}
             className="px-4 py-2 border border-silver/60 hover:border-silver disabled:opacity-40 disabled:cursor-not-allowed text-silver hover:text-white font-mono text-xs uppercase tracking-wider rounded-sm flex items-center gap-2 transition-colors"
           >
             <Glasses className="w-3.5 h-3.5" />
             <span>Enter VR</span>
+          </button>
+
+          <button
+            onClick={async () => {
+              if (isSessionActive) await handleExitXR();
+              setViewMode((prev) => (prev === 'webcam' ? 'spatial' : 'webcam'));
+            }}
+            disabled={!xrReport.webcamArSupported}
+            className={`px-4 py-2 font-mono text-xs uppercase tracking-wider rounded-sm flex items-center gap-2 transition-colors border ${
+              viewMode === 'webcam'
+                ? 'bg-electric border-electric text-white'
+                : 'border-silver/60 hover:border-silver text-silver hover:text-white'
+            } disabled:opacity-40 disabled:cursor-not-allowed`}
+          >
+            <Camera className="w-3.5 h-3.5" />
+            <span>WEBCAM AR</span>
           </button>
 
           {isSessionActive && (
@@ -447,7 +483,7 @@ export const XRLab: React.FC<XRLabProps> = ({
       </div>
 
       {/* XR Notices / Errors */}
-      {xrReport.status === 'xr_unavailable' && (
+      {viewMode === 'spatial' && xrReport.status === 'xr_unavailable' && (
         <div className="p-3 bg-obsidian-surface border border-amber-900/50 rounded-sm text-xs font-mono text-amber-200/90 flex items-start gap-2.5">
           <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div>
@@ -469,45 +505,48 @@ export const XRLab: React.FC<XRLabProps> = ({
         </div>
       )}
 
-      {/* 3D / WebXR Canvas Viewport */}
-      <div className="bg-obsidian-surface border border-graphite-border rounded-sm overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-graphite-border flex items-center justify-between text-[11px] font-mono text-violet-muted">
-          <span>
-            {isSessionActive
-              ? `Immersive Session: ${sessionMode}`
-              : 'Interactive Desktop 3D Preview — Drag to orbit, scroll to zoom'}
-          </span>
-          <span>f(x) = ½ xᵀ Q x + cᵀ x</span>
-        </div>
-
-        {!hasWebGL ? (
-          <div className="h-[480px] flex flex-col items-center justify-center text-center p-6 font-mono text-xs gap-2">
-            <span className="text-chrome uppercase tracking-wider font-semibold">
-              WebGL / XR Viewport Unavailable
+      {viewMode === 'webcam' ? (
+        <WebcamARView params={qpParams} webcamSupported={xrReport.webcamArSupported} />
+      ) : (
+        <div className="bg-obsidian-surface border border-graphite-border rounded-sm overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-graphite-border flex items-center justify-between text-[11px] font-mono text-violet-muted">
+            <span>
+              {isSessionActive
+                ? `Immersive Session: ${sessionMode}`
+                : 'Interactive Desktop 3D Preview — Drag to orbit, scroll to zoom'}
             </span>
-            <span className="text-violet-muted max-w-md">
-              WebGL hardware acceleration is disabled in this browser context. Solver computations remain unaffected.
-            </span>
+            <span>f(x) = ½ xᵀ Q x + cᵀ x</span>
           </div>
-        ) : (
-          <WebGLErrorBoundary>
-            <div className="h-[480px] w-full bg-obsidian">
-              <Canvas camera={{ position: [6, 6, 8], fov: 45 }}>
-                <XR store={xrStore}>
-                  <XRSceneContent
-                    params={qpParams}
-                    placedPosition={placedPosition}
-                    onPlaceSurface={setPlacedPosition}
-                    onSessionChange={setSessionMode}
-                    onReset={handleReset}
-                    reducedMotion={reducedMotion}
-                  />
-                </XR>
-              </Canvas>
+
+          {!hasWebGL ? (
+            <div className="h-[480px] flex flex-col items-center justify-center text-center p-6 font-mono text-xs gap-2">
+              <span className="text-chrome uppercase tracking-wider font-semibold">
+                WebGL / XR Viewport Unavailable
+              </span>
+              <span className="text-violet-muted max-w-md">
+                WebGL hardware acceleration is disabled in this browser context. Solver computations remain unaffected.
+              </span>
             </div>
-          </WebGLErrorBoundary>
-        )}
-      </div>
+          ) : (
+            <WebGLErrorBoundary>
+              <div className="h-[480px] w-full bg-obsidian">
+                <Canvas camera={{ position: [6, 6, 8], fov: 45 }}>
+                  <XR store={xrStore}>
+                    <XRSceneContent
+                      params={qpParams}
+                      placedPosition={placedPosition}
+                      onPlaceSurface={setPlacedPosition}
+                      onSessionChange={setSessionMode}
+                      onReset={handleReset}
+                      reducedMotion={reducedMotion}
+                    />
+                  </XR>
+                </Canvas>
+              </div>
+            </WebGLErrorBoundary>
+          )}
+        </div>
+      )}
     </div>
   );
 };
