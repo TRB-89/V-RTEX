@@ -11,6 +11,9 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes('@react-three/xr') || id.includes('@pmndrs/xr') || id.includes('@iwer')) {
+            return 'vendor-xr';
+          }
           if (id.includes('node_modules/three') || id.includes('@react-three')) {
             return 'vendor-three';
           }

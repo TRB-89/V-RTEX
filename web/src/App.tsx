@@ -13,6 +13,9 @@ const ConvergenceLab = lazy(() =>
 const GpuPerformanceLab = lazy(() =>
   import('./components/GpuPerformanceLab').then((m) => ({ default: m.GpuPerformanceLab }))
 );
+const XRLab = lazy(() =>
+  import('./components/XRLab').then((m) => ({ default: m.XRLab }))
+);
 import type { 
   SolverResult, 
   ProblemPreset, 
@@ -26,7 +29,7 @@ import {
 } from './api/client';
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr'>('overview');
   const [capabilities, setCapabilities] = useState<ApiCapabilitiesResponse | null>(null);
   const [health, setHealth] = useState<ApiHealthResponse | null>(null);
   const [apiStatus, setApiStatus] = useState<'checking' | 'online' | 'offline'>('checking');
@@ -167,6 +170,18 @@ export const App: React.FC = () => {
           <div className="pt-14">
             <Suspense fallback={<div className="p-8 text-xs font-mono text-ash">Loading GPU Performance Lab...</div>}>
               <GpuPerformanceLab benchmarkData={benchmarkData} />
+            </Suspense>
+          </div>
+        )}
+
+        {activeTab === 'xr' && (
+          <div className="pt-14">
+            <Suspense fallback={<div className="p-8 text-xs font-mono text-ash">Loading XR Lab...</div>}>
+              <XRLab
+                formulation={problemFormulation}
+                activeResult={activeResult}
+                reducedMotion={reducedMotion}
+              />
             </Suspense>
           </div>
         )}

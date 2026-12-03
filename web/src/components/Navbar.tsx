@@ -3,8 +3,8 @@ import { Activity, Menu, X, ArrowUpRight } from 'lucide-react';
 import type { ApiCapabilitiesResponse, ApiHealthResponse } from '../api/client';
 
 interface NavbarProps {
-  activeTab: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks';
-  setActiveTab: (tab: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks') => void;
+  activeTab: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr';
+  setActiveTab: (tab: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr') => void;
   capabilities: ApiCapabilitiesResponse | null;
   health: ApiHealthResponse | null;
   apiStatus: 'checking' | 'online' | 'offline';
@@ -30,15 +30,16 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const isCudaReady = capabilities?.cuda?.available;
 
-  const navItems: Array<{ id: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks'; label: string }> = [
+  const navItems: Array<{ id: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr'; label: string }> = [
     { id: 'overview', label: 'Overview' },
     { id: 'workspace', label: 'Solver' },
     { id: 'matrix', label: 'Matrix' },
     { id: 'convergence', label: 'Convergence' },
     { id: 'benchmarks', label: 'Performance' },
+    { id: 'xr', label: 'XR Lab' },
   ];
 
-  const handleTabClick = (id: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks') => {
+  const handleTabClick = (id: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr') => {
     setActiveTab(id);
     setMobileMenuOpen(false);
   };
