@@ -28,7 +28,17 @@ export const Navbar: React.FC<NavbarProps> = ({
   onLaunchSolver,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isSlowWakeup, setIsSlowWakeup] = useState(false);
   const isCudaReady = capabilities?.cuda?.available;
+
+  React.useEffect(() => {
+    if (apiStatus !== 'checking') {
+      setIsSlowWakeup(false);
+      return;
+    }
+    const timer = setTimeout(() => setIsSlowWakeup(true), 3000);
+    return () => clearTimeout(timer);
+  }, [apiStatus]);
 
   const navItems: Array<{ id: 'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr'; label: string }> = [
     { id: 'overview', label: 'Overview' },
@@ -116,7 +126,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               <>
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
                 <span className="text-amber-300 tracking-wider" title="Connecting to Render backend (Render Free may take 30–50s to cold start)...">
-                  CONNECTING...
+                  {isSlowWakeup ? 'WAKING BACKEND...' : 'CONNECTING...'}
                 </span>
               </>
             ) : (
