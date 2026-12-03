@@ -20,12 +20,15 @@ import {
   FlipHorizontal2,
   Maximize2,
   Minimize2,
+  Bug,
 } from 'lucide-react';
 import { SolverApiClient } from '../api/client';
 import type { SolverResult } from '../types/solver';
 import {
+  analyzeImagePolygon,
   analyzePolygonMm,
   applyHomography,
+  clientPointToVideoImageCoords,
   computePlanarDistanceMm,
   computePlanarHomography,
   computeRectangularHomography,
@@ -68,6 +71,15 @@ interface SpatialLabProps {
 }
 
 type MeasureMode = 'distance' | 'four_point_area' | 'polygon' | 'room';
+type CaptureSource = 'Left' | 'Right' | 'Click';
+
+interface CapturedMeasurementPoint {
+  id: number;
+  imgPt: Point2D;
+  planeMm: Point2D | null;
+  source: CaptureSource;
+  capturedAtMs: number;
+}
 type CalibrationMode = 'hiro' | 'manual_rect';
 type MaterialCategory = 'tiles' | 'paint' | 'concrete';
 type DisplayUnit = 'm' | 'cm' | 'mm' | 'ft';
@@ -110,8 +122,17 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
   const handLandmarkerRef = useRef<HandLandmarker | null>(null);
   const latestHomographyRef = useRef<HomographyResult | null>(null);
   const hadMarkerRef = useRef<boolean>(false);
-  const dualTrackerRef = useRef(new DualHandTracker({ pinchCooldownMs: 600, confirmHoldMs: 450, resetHoldMs: 800 }));
+  const dualTrackerRef = useRef(
+    new DualHandTracker({
+      pinchCooldownMs: 500,
+      confirmHoldMs: 500,
+      resetHoldMs: 900,
+      postPinchSuppressMs: 600,
+      missingGraceMs: 150,
+    })
+  );
   const pulseUntilRef = useRef<number>(0);
+  const nextPointIdRef = useRef<number>(1);
 
   const webcamSupported = useMemo(() => detectWebcamARAvailability(), []);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -146,6 +167,30 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     conf: 0,
   });
   const [handDelegate, setHandDelegate] = useState<string>('NONE');
+  const [showDebugHud, setShowDebugHud] = useState<boolean>(false);
+  const [debugInfo, setDebugInfo] = useState<{
+    detectedHands: number;
+    leftGesture: string;
+    rightGesture: string;
+    leftPinchEvent: string;
+    rightPinchEvent: string;
+    leftTip: string;
+    rightTip: string;
+    lastCaptureEvent: string;
+    rejectedReason: string | null;
+    calibrationValid: boolean;
+  }>({
+    detectedHands: 0,
+    leftGesture: 'NONE',
+    rightGesture: 'NONE',
+    leftPinchEvent: 'NONE',
+    rightPinchEvent: 'NONE',
+    leftTip: '—',
+    rightTip: '—',
+    lastCaptureEvent: 'None',
+    rejectedReason: null,
+    calibrationValid: false,
+  });
 
   // Refs for animation loop
   const handEnabledRef = useRef(handTrackingEnabled);
@@ -165,17 +210,17 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
   // Measurement State
   const [measureMode, setMeasureMode] = useState<MeasureMode>('four_point_area');
   const [displayUnit, setDisplayUnit] = useState<DisplayUnit>('m');
-  const [pointsMm, setPointsMm] = useState<Point2D[]>([]);
+  const [capturedPoints, setCapturedPoints] = useState<CapturedMeasurementPoint[]>([]);
   const [frozen, setFrozen] = useState<boolean>(false);
   const [history, setHistory] = useState<ConfirmedMeasurement[]>([]);
   const [overrideFloorAreaM2, setOverrideFloorAreaM2] = useState<number | null>(null);
 
-  const pointsMmRef = useRef<Point2D[]>([]);
+  const capturedPointsRef = useRef<CapturedMeasurementPoint[]>([]);
   const measureModeRef = useRef<MeasureMode>('four_point_area');
   const displayUnitRef = useRef<DisplayUnit>('m');
   const frozenRef = useRef<boolean>(false);
 
-  useEffect(() => { pointsMmRef.current = pointsMm; }, [pointsMm]);
+  useEffect(() => { capturedPointsRef.current = capturedPoints; }, [capturedPoints]);
   useEffect(() => { measureModeRef.current = measureMode; }, [measureMode]);
   useEffect(() => { displayUnitRef.current = displayUnit; }, [displayUnit]);
   useEffect(() => { frozenRef.current = frozen; }, [frozen]);
@@ -265,10 +310,26 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
   };
 
   // Derived measurements
+  const isCalibratedMeasurement = useMemo(() => {
+    return capturedPoints.length > 0 && capturedPoints.every((p) => p.planeMm !== null);
+  }, [capturedPoints]);
+
+  const pointsMm = useMemo(() => {
+    if (!isCalibratedMeasurement) return [] as Point2D[];
+    return capturedPoints.map((p) => p.planeMm as Point2D);
+  }, [capturedPoints, isCalibratedMeasurement]);
+
   const distanceUnits = useMemo(() => {
     if ((measureMode !== 'distance' && measureMode !== 'room') || pointsMm.length < 2) return null;
     return convertMmToUnits(computePlanarDistanceMm(pointsMm[0], pointsMm[1]));
   }, [measureMode, pointsMm]);
+
+  const imagePolygonAnalysis = useMemo(() => {
+    if ((measureMode !== 'four_point_area' && measureMode !== 'polygon') || capturedPoints.length < 3) {
+      return null;
+    }
+    return analyzeImagePolygon(capturedPoints.map((p) => p.imgPt));
+  }, [measureMode, capturedPoints]);
 
   const polygonAnalysis = useMemo(() => {
     if ((measureMode !== 'four_point_area' && measureMode !== 'polygon') || pointsMm.length < 3) {
@@ -279,21 +340,29 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
 
   const fourPointProgressLabel = useMemo(() => {
     if (measureMode !== 'four_point_area') return null;
-    if (pointsMm.length === 0) return '0/4 — Place first point';
-    if (pointsMm.length === 1) return '1/4 — Place second point';
-    if (pointsMm.length === 2) return '2/4 — Place third point';
-    if (pointsMm.length === 3) return '3/4 — Place final point';
+    if (capturedPoints.length === 0) return '0/4 — Place first point';
+    if (capturedPoints.length === 1) return '1/4 — Place second point';
+    if (capturedPoints.length === 2) return '2/4 — Place third point';
+    if (capturedPoints.length === 3) return '3/4 — Place final point';
     if (polygonAnalysis?.valid) return '4/4 — Area captured';
-    return `4/4 — ${polygonAnalysis?.reason || 'Invalid polygon'}`;
-  }, [measureMode, pointsMm.length, polygonAnalysis]);
+    if (polygonAnalysis && !polygonAnalysis.valid) return `4/4 — ${polygonAnalysis.reason || 'Invalid polygon'}`;
+    if (imagePolygonAnalysis?.valid) return '4/4 — Visual polygon captured';
+    return `4/4 — ${imagePolygonAnalysis?.reason || 'Invalid polygon'}`;
+  }, [measureMode, capturedPoints.length, polygonAnalysis, imagePolygonAnalysis]);
 
   const confirmActiveMeasurement = useCallback(() => {
-    const pts = pointsMmRef.current;
+    const rawPts = capturedPointsRef.current;
     const mode = measureModeRef.current;
     const unit = displayUnitRef.current;
 
-    if ((mode === 'distance' || mode === 'room') && pts.length >= 2) {
+    if (rawPts.some((p) => p.planeMm === null)) {
+      return;
+    }
+    const pts = rawPts.map((p) => p.planeMm as Point2D);
+
+    if ((mode === 'distance' || mode === 'room') && pts.length === 2) {
       const distMm = computePlanarDistanceMm(pts[0], pts[1]);
+      frozenRef.current = true;
       setFrozen(true);
       setHistory((prev) => [
         {
@@ -305,9 +374,13 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
         },
         ...prev,
       ]);
-    } else if ((mode === 'four_point_area' || mode === 'polygon') && pts.length >= 3) {
+    } else if (
+      (mode === 'four_point_area' && pts.length === 4) ||
+      (mode === 'polygon' && pts.length >= 3)
+    ) {
       const poly = analyzePolygonMm(pts);
       if (poly.valid) {
+        frozenRef.current = true;
         setFrozen(true);
         setHistory((prev) => [
           {
@@ -449,8 +522,8 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
         });
       }
 
-      // 2. Stored Calibrated Measurement Points & Polygon / Dimension Overlay
-      const ptsMm = pointsMmRef.current;
+      // 2. Stored Measurement Points & Polygon / Dimension Overlay (works both calibrated and uncalibrated!)
+      const rawPts = capturedPointsRef.current;
       const mode = measureModeRef.current;
       const unit = displayUnitRef.current;
       let activeCursorImg: Point2D | null = null;
@@ -467,10 +540,14 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
         }
       }
 
-      if (homography?.valid && ptsMm.length > 0) {
-        const imgPts = ptsMm
-          .map((pm) => applyHomography(homography.planeToImage, pm))
-          .filter((p): p is Point2D => p !== null);
+      if (rawPts.length > 0) {
+        const allCalibrated = Boolean(homography?.valid) && rawPts.every((p) => p.planeMm !== null);
+        const imgPts: Point2D[] = rawPts.map((pt) => {
+          if (homography?.valid && pt.planeMm !== null) {
+            return applyHomography(homography.planeToImage, pt.planeMm) ?? pt.imgPt;
+          }
+          return pt.imgPt;
+        });
 
         if (imgPts.length > 0) {
           const isClosedPoly =
@@ -504,57 +581,85 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
             ctx.restore();
           }
 
-          // Edge length labels
-          const edgeCount = isClosedPoly ? imgPts.length : imgPts.length - 1;
-          for (let i = 0; i < edgeCount; i++) {
-            const j = (i + 1) % imgPts.length;
-            const dMm = computePlanarDistanceMm(ptsMm[i], ptsMm[j]);
-            const mx = (imgPts[i].x + imgPts[j].x) / 2;
-            const my = (imgPts[i].y + imgPts[j].y) / 2;
-            const txt = formatLength(dMm, unit);
-            ctx.fillStyle = 'rgba(8, 8, 12, 0.85)';
-            ctx.fillRect(mx - 32, my - 10, 64, 16);
-            ctx.fillStyle = '#FFFFFF';
-            ctx.font = '10px monospace';
-            ctx.fillText(txt, mx - 26, my + 2);
+          // Edge length labels (ONLY when calibrated — never fabricate metric lengths)
+          if (allCalibrated) {
+            const edgeCount = isClosedPoly ? imgPts.length : imgPts.length - 1;
+            for (let i = 0; i < edgeCount; i++) {
+              const j = (i + 1) % imgPts.length;
+              const dMm = computePlanarDistanceMm(rawPts[i].planeMm!, rawPts[j].planeMm!);
+              const mx = (imgPts[i].x + imgPts[j].x) / 2;
+              const my = (imgPts[i].y + imgPts[j].y) / 2;
+              const txt = formatLength(dMm, unit);
+              ctx.fillStyle = 'rgba(8, 8, 12, 0.85)';
+              ctx.fillRect(mx - 32, my - 10, 64, 16);
+              ctx.fillStyle = '#FFFFFF';
+              ctx.font = '10px monospace';
+              ctx.fillText(txt, mx - 26, my + 2);
+            }
           }
 
-          // Centroid floating area label
+          // Centroid floating area label (calibrated metric area OR uncalibrated notice)
           if (isClosedPoly) {
-            const poly = analyzePolygonMm(ptsMm);
-            if (poly.valid) {
-              const centImg = applyHomography(homography.planeToImage, poly.centroidMm);
-              if (centImg) {
-                const areaTxt = formatArea(poly.areaM2, unit);
+            if (allCalibrated) {
+              const poly = analyzePolygonMm(rawPts.map((p) => p.planeMm as Point2D));
+              if (poly.valid && homography?.valid) {
+                const centImg = applyHomography(homography.planeToImage, poly.centroidMm);
+                if (centImg) {
+                  const areaTxt = formatArea(poly.areaM2, unit);
+                  ctx.fillStyle = 'rgba(8, 8, 12, 0.9)';
+                  ctx.strokeStyle = '#2514ED';
+                  ctx.lineWidth = 1.5;
+                  ctx.fillRect(centImg.x - 55, centImg.y - 14, 110, 24);
+                  ctx.strokeRect(centImg.x - 55, centImg.y - 14, 110, 24);
+                  ctx.fillStyle = '#FFFFFF';
+                  ctx.font = 'bold 12px monospace';
+                  ctx.fillText(areaTxt, centImg.x - 42, centImg.y + 2);
+                }
+              }
+            } else {
+              const imgPoly = analyzeImagePolygon(imgPts);
+              if (imgPoly.valid) {
+                const cx = imgPoly.centroidPx.x;
+                const cy = imgPoly.centroidPx.y;
+                const notice = 'CALIBRATION REQUIRED FOR METRIC AREA';
                 ctx.fillStyle = 'rgba(8, 8, 12, 0.9)';
-                ctx.strokeStyle = '#2514ED';
+                ctx.strokeStyle = '#F59E0B';
                 ctx.lineWidth = 1.5;
-                ctx.fillRect(centImg.x - 55, centImg.y - 14, 110, 24);
-                ctx.strokeRect(centImg.x - 55, centImg.y - 14, 110, 24);
-                ctx.fillStyle = '#FFFFFF';
-                ctx.font = 'bold 12px monospace';
-                ctx.fillText(areaTxt, centImg.x - 42, centImg.y + 2);
+                ctx.fillRect(cx - 125, cy - 12, 250, 22);
+                ctx.strokeRect(cx - 125, cy - 12, 250, 22);
+                ctx.fillStyle = '#FCD34D';
+                ctx.font = 'bold 10px monospace';
+                ctx.fillText(notice, cx - 118, cy + 3);
               }
             }
           }
 
-          // Endpoint markers A, B, C, D...
+          // Endpoint markers A, B, C, D... with glowing confirmation pulse
           const pointLabels = ['A', 'B', 'C', 'D'];
           const pulseActive = nowMs < pulseUntilRef.current;
           imgPts.forEach((pt, idx) => {
             if (pulseActive && idx === imgPts.length - 1) {
-              ctx.strokeStyle = 'rgba(34, 211, 238, 0.7)';
-              ctx.lineWidth = 2;
+              ctx.save();
+              ctx.strokeStyle = 'rgba(34, 211, 238, 0.9)';
+              ctx.lineWidth = 2.5;
               ctx.beginPath();
-              ctx.arc(pt.x, pt.y, 14, 0, Math.PI * 2);
+              ctx.arc(pt.x, pt.y, 16, 0, Math.PI * 2);
               ctx.stroke();
+              ctx.restore();
             }
+            ctx.save();
+            ctx.shadowColor = '#22D3EE';
+            ctx.shadowBlur = 10;
             ctx.fillStyle = '#FFFFFF';
             ctx.beginPath();
             ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
             ctx.fill();
-            ctx.strokeStyle = '#22D3EE';
-            ctx.lineWidth = 2;
+            ctx.restore();
+
+            ctx.strokeStyle = rawPts[idx]?.source === 'Right' ? '#A78BFA' : '#22D3EE';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
             ctx.stroke();
 
             const lbl = pointLabels[idx] ?? `P${idx + 1}`;
@@ -615,28 +720,75 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     []
   );
 
-  const capturePointFromImageCoord = useCallback((imgPt: Point2D, nowMs: number) => {
-    const hom = latestHomographyRef.current;
-    if (!hom?.valid || frozenRef.current) return;
-    const planePt = applyHomography(hom.imageToPlane, imgPt);
-    if (!planePt) return;
+  const capturePointFromImageCoord = useCallback(
+    (imgPt: Point2D, source: CaptureSource, nowMs: number) => {
+      if (frozenRef.current) {
+        setDebugInfo((d) => ({
+          ...d,
+          rejectedReason: 'Measurement is frozen — press Reset or Undo.',
+        }));
+        return;
+      }
 
-    setPointsMm((prev) => {
+      const hom = latestHomographyRef.current;
+      const planePt = hom?.valid ? applyHomography(hom.imageToPlane, imgPt) : null;
       const mode = measureModeRef.current;
-      // Prevent duplicate points (< 5 mm)
-      if (prev.some((existing) => computePlanarDistanceMm(existing, planePt) < 5)) {
-        return prev;
-      }
-      pulseUntilRef.current = nowMs + 350;
-      if ((mode === 'distance' || mode === 'room') && prev.length >= 2) {
-        return [planePt];
-      }
+      const prev = capturedPointsRef.current;
+
       if (mode === 'four_point_area' && prev.length >= 4) {
-        return prev; // Wait for Reset/Undo once 4/4 points are captured
+        setDebugInfo((d) => ({
+          ...d,
+          rejectedReason: '4/4 polygon complete — press Undo or Reset to recapture.',
+        }));
+        return;
       }
-      return [...prev, planePt];
-    });
-  }, []);
+
+      // Duplicate check (5 mm if calibrated, 12 px if uncalibrated)
+      const isDuplicate = prev.some((existing) => {
+        if (planePt && existing.planeMm) {
+          return computePlanarDistanceMm(existing.planeMm, planePt) < 5;
+        }
+        return Math.hypot(existing.imgPt.x - imgPt.x, existing.imgPt.y - imgPt.y) < 12;
+      });
+      if (isDuplicate) {
+        setDebugInfo((d) => ({
+          ...d,
+          rejectedReason: 'Duplicate point ignored (too close to existing point).',
+        }));
+        return;
+      }
+
+      const newPoint: CapturedMeasurementPoint = {
+        id: nextPointIdRef.current++,
+        imgPt,
+        planeMm: planePt,
+        source,
+        capturedAtMs: nowMs,
+      };
+
+      const nextList =
+        (mode === 'distance' || mode === 'room') && prev.length >= 2
+          ? [newPoint]
+          : [...prev, newPoint];
+
+      // Update ref synchronously so same-frame or consecutive-hand pinches & rAF never see stale state
+      capturedPointsRef.current = nextList;
+      pulseUntilRef.current = nowMs + 450;
+      setCapturedPoints(nextList);
+
+      const pointLabels = ['A', 'B', 'C', 'D'];
+      const label = pointLabels[nextList.length - 1] ?? `P${nextList.length}`;
+      setDebugInfo((d) => ({
+        ...d,
+        lastCaptureEvent: `${source} -> Point ${label} (${Math.round(imgPt.x)}, ${Math.round(imgPt.y)})${
+          planePt ? '' : ' [Uncalibrated]'
+        }`,
+        rejectedReason: null,
+        calibrationValid: Boolean(hom?.valid),
+      }));
+    },
+    []
+  );
 
   const startCamera = async () => {
     setCameraError(null);
@@ -698,11 +850,45 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
       let lastVideoTime = -1;
       let lastHandRunMs = 0;
       let lastStatusSnapshot = '';
+      let lastDebugSnapshot = '';
       let lastDualResult: DualHandFrameResult | null = null;
+      let syntheticHandFrame: {
+        landmarks: HandLandmark[][];
+        handednesses?: Array<Array<{ categoryName?: string; score?: number }>>;
+        expiresAtMs: number;
+      } | null = null;
+
+      const onSyntheticHandFrame = (ev: Event) => {
+        const detail = (ev as CustomEvent).detail;
+        if (detail && Array.isArray(detail.landmarks)) {
+          syntheticHandFrame = {
+            landmarks: detail.landmarks,
+            handednesses: detail.handednesses,
+            expiresAtMs: performance.now() + 200,
+          };
+        }
+      };
+      window.addEventListener('vortex:hand-frame', onSyntheticHandFrame);
+      const cleanupSyntheticListener = () => {
+        window.removeEventListener('vortex:hand-frame', onSyntheticHandFrame);
+      };
+      // Ensure listener is removed when stopCamera cancels animId
+      const origCancel = animIdRef.current;
+      void origCancel;
+      stream.getTracks().forEach((t) => {
+        t.addEventListener('ended', cleanupSyntheticListener, { once: true });
+      });
 
       const tick = () => {
         animIdRef.current = requestAnimationFrame(tick);
         if (video.readyState < video.HAVE_CURRENT_DATA) return;
+
+        const curVw = video.videoWidth || vw;
+        const curVh = video.videoHeight || vh;
+        if (overlayRef.current && (overlayRef.current.width !== curVw || overlayRef.current.height !== curVh)) {
+          overlayRef.current.width = curVw;
+          overlayRef.current.height = curVh;
+        }
 
         const nowMs = performance.now();
         let activeCorners: Point2D[] | null = null;
@@ -755,17 +941,24 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
         }
 
         // 2. Dual-Hand Landmark & Gesture Tracking
+        const hasSynthetic = Boolean(syntheticHandFrame && nowMs <= syntheticHandFrame.expiresAtMs);
         if (
           handEnabledRef.current &&
-          handLandmarkerRef.current &&
-          video.currentTime !== lastVideoTime &&
+          (handLandmarkerRef.current || hasSynthetic) &&
+          (hasSynthetic || video.currentTime !== lastVideoTime) &&
           nowMs - lastHandRunMs >= 28
         ) {
           lastVideoTime = video.currentTime;
           lastHandRunMs = nowMs;
 
           try {
-            const res = handLandmarkerRef.current.detectForVideo(video, nowMs);
+            const res = hasSynthetic
+              ? {
+                  landmarks: syntheticHandFrame!.landmarks,
+                  handednesses: syntheticHandFrame!.handednesses,
+                }
+              : handLandmarkerRef.current!.detectForVideo(video, nowMs);
+
             const dual = dualTrackerRef.current.update(
               (res.landmarks ?? []) as HandLandmark[][],
               res.handednesses,
@@ -790,23 +983,47 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
               });
             }
 
-            if (gestureEnabledRef.current) {
-              // Deterministic simultaneous or single-hand pinch capture
-              dual.captureOrder.forEach((side: HandSide) => {
-                const hand = side === 'Left' ? dual.left : dual.right;
-                if (hand.cursorNorm) {
-                  const imgPt = normalizedLandmarkToImageCoords(
-                    hand.cursorNorm,
-                    vw,
-                    vh,
-                    mirrorRef.current
-                  );
-                  capturePointFromImageCoord(imgPt, nowMs);
-                }
-              });
+            const leftTipImg = dual.left.cursorNorm
+              ? normalizedLandmarkToImageCoords(dual.left.cursorNorm, curVw, curVh, mirrorRef.current)
+              : null;
+            const rightTipImg = dual.right.cursorNorm
+              ? normalizedLandmarkToImageCoords(dual.right.cursorNorm, curVw, curVh, mirrorRef.current)
+              : null;
+            const detectedCount = (dual.left.detected ? 1 : 0) + (dual.right.detected ? 1 : 0);
+            const dbgSnap = `${detectedCount}|${dual.left.gesture}|${dual.right.gesture}|${dual.left.pinchEvent}|${dual.right.pinchEvent}|${Boolean(hom?.valid)}|${leftTipImg ? `${Math.round(leftTipImg.x)},${Math.round(leftTipImg.y)}` : '-'}|${rightTipImg ? `${Math.round(rightTipImg.x)},${Math.round(rightTipImg.y)}` : '-'}`;
+            if (dbgSnap !== lastDebugSnapshot) {
+              lastDebugSnapshot = dbgSnap;
+              setDebugInfo((prev) => ({
+                ...prev,
+                detectedHands: detectedCount,
+                leftGesture: dual.left.gesture,
+                rightGesture: dual.right.gesture,
+                leftPinchEvent:
+                  dual.left.pinchEvent !== 'NONE' ? dual.left.pinchEvent : prev.leftPinchEvent,
+                rightPinchEvent:
+                  dual.right.pinchEvent !== 'NONE' ? dual.right.pinchEvent : prev.rightPinchEvent,
+                leftTip: leftTipImg ? `(${Math.round(leftTipImg.x)}, ${Math.round(leftTipImg.y)})` : '—',
+                rightTip: rightTipImg ? `(${Math.round(rightTipImg.x)}, ${Math.round(rightTipImg.y)})` : '—',
+                calibrationValid: Boolean(hom?.valid),
+              }));
+            }
 
-              // Confirm / Reset from either hand
-              if (
+            if (gestureEnabledRef.current) {
+              // Deterministic simultaneous or single-hand pinch capture (has priority over confirm/reset)
+              if (dual.captureOrder.length > 0) {
+                dual.captureOrder.forEach((side: HandSide) => {
+                  const hand = side === 'Left' ? dual.left : dual.right;
+                  if (hand.cursorNorm) {
+                    const imgPt = normalizedLandmarkToImageCoords(
+                      hand.cursorNorm,
+                      curVw,
+                      curVh,
+                      mirrorRef.current
+                    );
+                    capturePointFromImageCoord(imgPt, side, nowMs);
+                  }
+                });
+              } else if (
                 dual.left.action === 'CONFIRM_MEASUREMENT' ||
                 dual.right.action === 'CONFIRM_MEASUREMENT'
               ) {
@@ -815,7 +1032,9 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                 dual.left.action === 'RESET_MEASUREMENT' ||
                 dual.right.action === 'RESET_MEASUREMENT'
               ) {
-                setPointsMm([]);
+                capturedPointsRef.current = [];
+                frozenRef.current = false;
+                setCapturedPoints([]);
                 setFrozen(false);
               }
             }
@@ -824,7 +1043,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
           }
         }
 
-        drawFrameOverlay(activeCorners, hom, lastDualResult, vw, vh, nowMs);
+        drawFrameOverlay(activeCorners, hom, lastDualResult, curVw, curVh, nowMs);
       };
 
       tick();
@@ -838,25 +1057,38 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     const canvas = overlayRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const u = ((e.clientX - rect.left) / rect.width) * canvas.width;
-    const v = ((e.clientY - rect.top) / rect.height) * canvas.height;
+    const imgPt = clientPointToVideoImageCoords(
+      e.clientX,
+      e.clientY,
+      rect,
+      canvas.width,
+      canvas.height
+    );
+    if (!imgPt) return;
 
     if (calibrationMode === 'manual_rect' && manualCornersPx.length < 4) {
-      setManualCornersPx((prev) => [...prev, { x: u, y: v }]);
+      setManualCornersPx((prev) => [...prev, imgPt]);
       return;
     }
 
-    capturePointFromImageCoord({ x: u, y: v }, performance.now());
+    capturePointFromImageCoord(imgPt, 'Click', performance.now());
   };
 
   const handleResetPoints = () => {
-    setPointsMm([]);
+    capturedPointsRef.current = [];
+    frozenRef.current = false;
+    setCapturedPoints([]);
     setFrozen(false);
+    setDebugInfo((d) => ({ ...d, rejectedReason: null }));
   };
 
   const handleUndoPoint = () => {
+    frozenRef.current = false;
     setFrozen(false);
-    setPointsMm((prev) => prev.slice(0, -1));
+    const next = capturedPointsRef.current.slice(0, -1);
+    capturedPointsRef.current = next;
+    setCapturedPoints(next);
+    setDebugInfo((d) => ({ ...d, rejectedReason: null }));
   };
 
   // Room & Material Estimator Calculations (supports direct polygon area override!)
@@ -1109,6 +1341,18 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
               </button>
 
               <button
+                onClick={() => setShowDebugHud((v) => !v)}
+                className={`px-2.5 py-1 border rounded-sm flex items-center gap-1 ${
+                  showDebugHud
+                    ? 'border-amber-600 bg-amber-950/40 text-amber-200'
+                    : 'border-graphite-border text-ash hover:text-chrome'
+                }`}
+              >
+                <Bug className="w-3 h-3" />
+                <span>DEBUG HUD: {showDebugHud ? 'ON' : 'OFF'}</span>
+              </button>
+
+              <button
                 onClick={() => setMirrorVideo((v) => !v)}
                 className="px-2.5 py-1 border border-graphite-border text-ash hover:text-chrome rounded-sm flex items-center gap-1"
               >
@@ -1318,6 +1562,56 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                     </div>
                   )}
 
+                  {!isCalibratedMeasurement && capturedPoints.length >= 3 && (
+                    <div className="absolute right-4 top-28 bg-[#08080C]/90 backdrop-blur-sm border border-amber-600 p-3 rounded-sm font-mono text-[11px] w-64 space-y-1.5">
+                      <div className="text-amber-300 font-bold uppercase">
+                        CALIBRATION REQUIRED FOR METRIC AREA
+                      </div>
+                      <div className="text-[10px] text-violet-muted">
+                        {imagePolygonAnalysis?.valid
+                          ? 'Visual polygon captured. Point camera at Hiro marker or set 4 reference corners for metric units.'
+                          : imagePolygonAnalysis?.reason || 'Place valid sequential polygon corners.'}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Toggleable Diagnostic Debug HUD in Fullscreen */}
+                  {showDebugHud && (
+                    <div
+                      data-testid="spatial-debug-hud"
+                      className="absolute left-4 top-24 bg-[#08080C]/90 backdrop-blur-sm border border-amber-700 p-3 rounded-sm font-mono text-[10px] w-72 space-y-1 text-ash"
+                    >
+                      <div className="text-amber-300 font-bold uppercase border-b border-graphite-border pb-1">
+                        Pinch Capture Diagnostics
+                      </div>
+                      <div>Detected Hands: <span className="text-chrome">{debugInfo.detectedHands}</span></div>
+                      <div>Left Gesture: <span className="text-cyan-300">{debugInfo.leftGesture}</span> (Pinch: {debugInfo.leftPinchEvent})</div>
+                      <div>Right Gesture: <span className="text-violet-300">{debugInfo.rightGesture}</span> (Pinch: {debugInfo.rightPinchEvent})</div>
+                      <div>Left Tip: <span className="text-chrome">{debugInfo.leftTip}</span></div>
+                      <div>Right Tip: <span className="text-chrome">{debugInfo.rightTip}</span></div>
+                      <div>Last Capture: <span className="text-emerald-300">{debugInfo.lastCaptureEvent}</span></div>
+                      <div>Calibration: <span className={debugInfo.calibrationValid ? 'text-emerald-300' : 'text-amber-300'}>{debugInfo.calibrationValid ? 'VALID' : 'UNCALIBRATED'}</span></div>
+                      <div>Captured Points: <span className="text-chrome">{capturedPoints.length}</span></div>
+                      <div>
+                        Polygon:{' '}
+                        <span className="text-chrome">
+                          {polygonAnalysis
+                            ? polygonAnalysis.valid
+                              ? 'VALID (CALIBRATED)'
+                              : `INVALID (${polygonAnalysis.reason})`
+                            : imagePolygonAnalysis
+                            ? imagePolygonAnalysis.valid
+                              ? 'VALID (VISUAL)'
+                              : `INVALID (${imagePolygonAnalysis.reason})`
+                            : 'INCOMPLETE'}
+                        </span>
+                      </div>
+                      {debugInfo.rejectedReason && (
+                        <div className="text-rose-300">Rejected: {debugInfo.rejectedReason}</div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Bottom Fullscreen HUD */}
                   <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-[#08080C]/85 backdrop-blur-sm border border-graphite-border px-3 py-2 rounded-sm flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
                     {!cameraActive && (
@@ -1355,6 +1649,14 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                     <button onClick={confirmActiveMeasurement} className="px-2 py-1 border border-emerald-700 text-emerald-300 rounded-sm">
                       Confirm
                     </button>
+                    <button
+                      onClick={() => setShowDebugHud((v) => !v)}
+                      className={`px-2 py-1 border rounded-sm ${
+                        showDebugHud ? 'border-amber-600 text-amber-200 bg-amber-950/40' : 'border-graphite-border text-ash'
+                      }`}
+                    >
+                      Debug
+                    </button>
                     <select
                       value={displayUnit}
                       onChange={(e) => setDisplayUnit(e.target.value as DisplayUnit)}
@@ -1391,7 +1693,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                 <div className="flex items-center gap-1.5">
                   <button
                     onClick={handleUndoPoint}
-                    disabled={pointsMm.length === 0}
+                    disabled={capturedPoints.length === 0}
                     className="px-2 py-1 border border-graphite-border disabled:opacity-40 text-ash hover:text-chrome rounded-sm text-[11px]"
                   >
                     Undo
@@ -1445,6 +1747,36 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                     </div>
                   ) : (
                     <span className="text-rose-300 text-[11px]">{polygonAnalysis.reason}</span>
+                  )}
+                </div>
+              )}
+
+              {!isCalibratedMeasurement && capturedPoints.length >= 3 && (
+                <div className="border-t border-graphite-border pt-2 flex items-center justify-between gap-2">
+                  <span className="text-amber-300 text-[11px] font-semibold">
+                    CALIBRATION REQUIRED FOR METRIC AREA
+                  </span>
+                  {imagePolygonAnalysis && !imagePolygonAnalysis.valid && (
+                    <span className="text-rose-300 text-[10px]">{imagePolygonAnalysis.reason}</span>
+                  )}
+                </div>
+              )}
+
+              {showDebugHud && !isFullscreenAR && (
+                <div
+                  data-testid="spatial-debug-hud"
+                  className="p-2.5 bg-[#08080C] border border-amber-700/70 rounded-sm text-[10px] grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 text-ash"
+                >
+                  <div>Hands: <span className="text-chrome">{debugInfo.detectedHands}</span></div>
+                  <div>Left: <span className="text-cyan-300">{debugInfo.leftGesture}</span> ({debugInfo.leftPinchEvent})</div>
+                  <div>Right: <span className="text-violet-300">{debugInfo.rightGesture}</span> ({debugInfo.rightPinchEvent})</div>
+                  <div>L Tip: <span className="text-chrome">{debugInfo.leftTip}</span></div>
+                  <div>R Tip: <span className="text-chrome">{debugInfo.rightTip}</span></div>
+                  <div>Calib: <span className={debugInfo.calibrationValid ? 'text-emerald-300' : 'text-amber-300'}>{debugInfo.calibrationValid ? 'VALID' : 'UNCALIBRATED'}</span></div>
+                  <div>Points: <span className="text-chrome">{capturedPoints.length}</span></div>
+                  <div className="col-span-2">Last Capture: <span className="text-emerald-300">{debugInfo.lastCaptureEvent}</span></div>
+                  {debugInfo.rejectedReason && (
+                    <div className="col-span-full text-rose-300">Rejected: {debugInfo.rejectedReason}</div>
                   )}
                 </div>
               )}

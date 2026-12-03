@@ -112,53 +112,90 @@ export function classifyHandGesture(
 export interface GestureEventResult {
   gesture: GestureType;
   action: 'NONE' | 'CAPTURE_POINT' | 'CONFIRM_MEASUREMENT' | 'RESET_MEASUREMENT';
+  pinchEvent: 'NONE' | 'ENTER' | 'RELEASE';
 }
 
 /**
  * Debounced gesture state machine with cooldowns and deliberate hold durations
- * for confirm (OPEN_PALM) and reset (CLOSED_FIST).
+ * for confirm (OPEN_PALM) and reset (CLOSED_FIST), plus post-pinch conflict suppression.
  */
 export class GestureStateMachine {
   private lastGesture: GestureType = 'NONE';
   private lastPinchAtMs = -Infinity;
+  private lastPinchReleaseMs = -Infinity;
   private holdStartMs: number | null = null;
   private holdTriggered = false;
 
   private readonly pinchCooldownMs: number;
   private readonly confirmHoldMs: number;
   private readonly resetHoldMs: number;
+  private readonly postPinchSuppressMs: number;
 
   constructor(options?: {
     pinchCooldownMs?: number;
     confirmHoldMs?: number;
     resetHoldMs?: number;
+    postPinchSuppressMs?: number;
   }) {
-    this.pinchCooldownMs = options?.pinchCooldownMs ?? 600;
-    this.confirmHoldMs = options?.confirmHoldMs ?? 450;
-    this.resetHoldMs = options?.resetHoldMs ?? 800;
+    this.pinchCooldownMs = options?.pinchCooldownMs ?? 500;
+    this.confirmHoldMs = options?.confirmHoldMs ?? 500;
+    this.resetHoldMs = options?.resetHoldMs ?? 900;
+    this.postPinchSuppressMs = options?.postPinchSuppressMs ?? 600;
   }
 
   update(landmarks: HandLandmark[], nowMs: number): GestureEventResult {
     const gesture = classifyHandGesture(landmarks, this.lastGesture === 'PINCH');
+    let pinchEvent: GestureEventResult['pinchEvent'] = 'NONE';
+
+    if (gesture === 'PINCH' && this.lastGesture !== 'PINCH') {
+      pinchEvent = 'ENTER';
+    } else if (gesture !== 'PINCH' && this.lastGesture === 'PINCH') {
+      pinchEvent = 'RELEASE';
+      this.lastPinchReleaseMs = nowMs;
+    }
+
+    const inPostPinchWindow =
+      nowMs - this.lastPinchAtMs < this.postPinchSuppressMs ||
+      nowMs - this.lastPinchReleaseMs < this.postPinchSuppressMs;
 
     if (gesture !== this.lastGesture) {
-      this.holdStartMs = gesture === 'OPEN_PALM' || gesture === 'CLOSED_FIST' ? nowMs : null;
+      this.holdStartMs =
+        !inPostPinchWindow && (gesture === 'OPEN_PALM' || gesture === 'CLOSED_FIST')
+          ? nowMs
+          : null;
       this.holdTriggered = false;
+    } else if (
+      this.holdStartMs === null &&
+      !inPostPinchWindow &&
+      (gesture === 'OPEN_PALM' || gesture === 'CLOSED_FIST')
+    ) {
+      // Begin hold timer only after post-pinch suppression window expires
+      this.holdStartMs = nowMs;
     }
 
     let action: GestureEventResult['action'] = 'NONE';
 
-    if (gesture === 'PINCH' && this.lastGesture !== 'PINCH') {
+    if (pinchEvent === 'ENTER') {
       if (nowMs - this.lastPinchAtMs >= this.pinchCooldownMs) {
         this.lastPinchAtMs = nowMs;
         action = 'CAPTURE_POINT';
       }
-    } else if (gesture === 'OPEN_PALM' && !this.holdTriggered && this.holdStartMs !== null) {
+    } else if (
+      !inPostPinchWindow &&
+      gesture === 'OPEN_PALM' &&
+      !this.holdTriggered &&
+      this.holdStartMs !== null
+    ) {
       if (nowMs - this.holdStartMs >= this.confirmHoldMs) {
         this.holdTriggered = true;
         action = 'CONFIRM_MEASUREMENT';
       }
-    } else if (gesture === 'CLOSED_FIST' && !this.holdTriggered && this.holdStartMs !== null) {
+    } else if (
+      !inPostPinchWindow &&
+      gesture === 'CLOSED_FIST' &&
+      !this.holdTriggered &&
+      this.holdStartMs !== null
+    ) {
       if (nowMs - this.holdStartMs >= this.resetHoldMs) {
         this.holdTriggered = true;
         action = 'RESET_MEASUREMENT';
@@ -166,7 +203,7 @@ export class GestureStateMachine {
     }
 
     this.lastGesture = gesture;
-    return { gesture, action };
+    return { gesture, action, pinchEvent };
   }
 
   reset() {
@@ -190,6 +227,7 @@ export interface TrackedHandOutput {
   landmarks: HandLandmark[];
   gesture: GestureType;
   action: GestureEventResult['action'];
+  pinchEvent: GestureEventResult['pinchEvent'];
   confidence: number;
   cursorNorm: { x: number; y: number } | null;
 }
@@ -205,6 +243,7 @@ interface HandSlot {
   smoother: LandmarkSmoother;
   sm: GestureStateMachine;
   lastWrist: { x: number; y: number } | null;
+  lastSeenMs: number;
 }
 
 /**
@@ -213,24 +252,30 @@ interface HandSlot {
  */
 export class DualHandTracker {
   private slots: Record<HandSide, HandSlot>;
+  private readonly missingGraceMs: number;
 
   constructor(options?: {
     alpha?: number;
     pinchCooldownMs?: number;
     confirmHoldMs?: number;
     resetHoldMs?: number;
+    postPinchSuppressMs?: number;
+    missingGraceMs?: number;
   }) {
     const alpha = options?.alpha ?? 0.45;
+    this.missingGraceMs = options?.missingGraceMs ?? 150;
     this.slots = {
       Left: {
         smoother: new LandmarkSmoother(alpha),
         sm: new GestureStateMachine(options),
         lastWrist: null,
+        lastSeenMs: -Infinity,
       },
       Right: {
         smoother: new LandmarkSmoother(alpha),
         sm: new GestureStateMachine(options),
         lastWrist: null,
+        lastSeenMs: -Infinity,
       },
     };
   }
@@ -242,6 +287,7 @@ export class DualHandTracker {
       landmarks: [],
       gesture: 'NONE',
       action: 'NONE',
+      pinchEvent: 'NONE',
       confidence: 0,
       cursorNorm: null,
     };
@@ -318,12 +364,15 @@ export class DualHandTracker {
       const slot = this.slots[side];
       const entry = assigned.get(side);
       if (!entry || entry.lms.length < 21) {
-        slot.smoother.reset();
-        slot.sm.reset();
-        slot.lastWrist = null;
+        if (nowMs - slot.lastSeenMs > this.missingGraceMs) {
+          slot.smoother.reset();
+          slot.sm.reset();
+          slot.lastWrist = null;
+        }
         return;
       }
 
+      slot.lastSeenMs = nowMs;
       const smoothed = slot.smoother.smooth(entry.lms);
       slot.lastWrist = { x: smoothed[0].x, y: smoothed[0].y };
       const ev = slot.sm.update(smoothed, nowMs);
@@ -337,6 +386,7 @@ export class DualHandTracker {
         landmarks: smoothed,
         gesture: ev.gesture,
         action: ev.action,
+        pinchEvent: ev.pinchEvent,
         confidence: entry.conf,
         cursorNorm: { x: smoothed[8].x, y: smoothed[8].y },
       };
@@ -364,6 +414,7 @@ export class DualHandTracker {
       this.slots[side].smoother.reset();
       this.slots[side].sm.reset();
       this.slots[side].lastWrist = null;
+      this.slots[side].lastSeenMs = -Infinity;
     });
   }
 }

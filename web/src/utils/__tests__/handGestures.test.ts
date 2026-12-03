@@ -96,15 +96,69 @@ describe('VØRTEX Hand Gesture Engine', () => {
     sm.update(open, 1600);
     expect(sm.update(pinch, 1700).action).toBe('CAPTURE_POINT');
 
-    // Open palm hold < 400ms does not confirm, >= 400ms confirms once
-    expect(sm.update(open, 2000).action).toBe('NONE');
-    expect(sm.update(open, 2450).action).toBe('CONFIRM_MEASUREMENT');
-    expect(sm.update(open, 2600).action).toBe('NONE');
+    // Release pinch, wait past 600ms post-pinch suppression, then hold open palm >= 500ms
+    sm.update(open, 1800);
+    expect(sm.update(open, 2450).action).toBe('NONE');
+    expect(sm.update(open, 3000).action).toBe('CONFIRM_MEASUREMENT');
+    expect(sm.update(open, 3150).action).toBe('NONE');
 
-    // Closed fist hold >= 800ms resets once
+    // Closed fist hold >= 900ms resets once
     const fist = makeBaseHand();
-    expect(sm.update(fist, 3000).action).toBe('NONE');
-    expect(sm.update(fist, 3850).action).toBe('RESET_MEASUREMENT');
+    expect(sm.update(fist, 3300).action).toBe('NONE');
+    expect(sm.update(fist, 4250).action).toBe('RESET_MEASUREMENT');
+  });
+
+  it('prevents held-pinch re-triggers, suppresses post-pinch confirm/reset conflicts, and survives 1-frame dropouts', () => {
+    const tracker = new DualHandTracker({
+      alpha: 1.0,
+      pinchCooldownMs: 400,
+      confirmHoldMs: 400,
+      resetHoldMs: 800,
+      postPinchSuppressMs: 600,
+      missingGraceMs: 150,
+    });
+
+    const pinch = makeBaseHand();
+    pinch[8] = { x: 0.45, y: 0.25, z: 0 };
+    pinch[4] = { x: 0.47, y: 0.25, z: 0 };
+
+    const open = makeBaseHand();
+    open[6] = { x: 0.45, y: 0.40, z: 0 }; open[8] = { x: 0.45, y: 0.22, z: 0 };
+    open[10] = { x: 0.50, y: 0.38, z: 0 }; open[12] = { x: 0.50, y: 0.20, z: 0 };
+    open[14] = { x: 0.54, y: 0.40, z: 0 }; open[16] = { x: 0.54, y: 0.22, z: 0 };
+    open[18] = { x: 0.58, y: 0.43, z: 0 }; open[20] = { x: 0.58, y: 0.28, z: 0 };
+
+    // Frame 1: rising edge pinch -> ENTER + CAPTURE_POINT
+    const f1 = tracker.update([pinch], [[{ categoryName: 'Left', score: 0.95 }]], false, 1000);
+    expect(f1.captureOrder).toEqual(['Left']);
+    expect(f1.left.pinchEvent).toBe('ENTER');
+
+    // Frame 2: held pinch -> NO new capture
+    const f2 = tracker.update([pinch], [[{ categoryName: 'Left', score: 0.95 }]], false, 1100);
+    expect(f2.captureOrder).toEqual([]);
+    expect(f2.left.pinchEvent).toBe('NONE');
+
+    // Frame 3: 1-frame transient dropout (50ms < 150ms grace)
+    const f3 = tracker.update([], undefined, false, 1150);
+    expect(f3.status).toBe('NO HANDS DETECTED');
+
+    // Frame 4: hand returns still pinching -> grace period preserves held pinch state, no double capture!
+    const f4 = tracker.update([pinch], [[{ categoryName: 'Left', score: 0.95 }]], false, 1200);
+    expect(f4.captureOrder).toEqual([]);
+
+    // Frame 5: release pinch -> RELEASE event
+    const f5 = tracker.update([open], [[{ categoryName: 'Left', score: 0.95 }]], false, 1300);
+    expect(f5.left.pinchEvent).toBe('RELEASE');
+    expect(f5.left.action).toBe('NONE');
+
+    // Frame 6: open palm inside postPinchSuppressMs (1300 + 600 = 1900) must NOT confirm even after 450ms
+    const f6 = tracker.update([open], [[{ categoryName: 'Left', score: 0.95 }]], false, 1750);
+    expect(f6.left.action).toBe('NONE');
+
+    // After suppression expires (1950) + confirmHoldMs (400) -> confirms cleanly
+    tracker.update([open], [[{ categoryName: 'Left', score: 0.95 }]], false, 1950);
+    const f8 = tracker.update([open], [[{ categoryName: 'Left', score: 0.95 }]], false, 2400);
+    expect(f8.left.action).toBe('CONFIRM_MEASUREMENT');
   });
 
   it('smooths landmarks temporally via LandmarkSmoother', () => {

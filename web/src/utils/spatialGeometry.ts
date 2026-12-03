@@ -469,3 +469,110 @@ export function analyzePolygonMm(verticesMm: Point2D[]): PolygonAnalysisResult {
     rectangleFit,
   };
 }
+
+export interface ImagePolygonAnalysisResult {
+  valid: boolean;
+  centroidPx: Point2D;
+  areaPx2: number;
+  reason?: string;
+}
+
+/**
+ * Validates an uncalibrated image-space polygon (in pixels) for self-intersection,
+ * duplicate vertices (< 10 px), and degenerate collinear area (< 100 px^2).
+ */
+export function analyzeImagePolygon(imgPts: Point2D[]): ImagePolygonAnalysisResult {
+  const n = imgPts.length;
+  if (n < 3) {
+    return { valid: false, centroidPx: { x: 0, y: 0 }, areaPx2: 0, reason: 'At least 3 points required.' };
+  }
+
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      if (Math.hypot(imgPts[i].x - imgPts[j].x, imgPts[i].y - imgPts[j].y) < 10) {
+        return {
+          valid: false,
+          centroidPx: { x: 0, y: 0 },
+          areaPx2: 0,
+          reason: 'Duplicate or overlapping visual vertices (< 10 px).',
+        };
+      }
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    const a = imgPts[i];
+    const b = imgPts[(i + 1) % n];
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const c = imgPts[j];
+      const d = imgPts[(j + 1) % n];
+      if (segmentsIntersect(a, b, c, d)) {
+        return {
+          valid: false,
+          centroidPx: { x: 0, y: 0 },
+          areaPx2: 0,
+          reason: 'Self-intersecting polygon detected. Place points sequentially around the boundary.',
+        };
+      }
+    }
+  }
+
+  const signedArea = polygonSignedArea(imgPts);
+  const areaPx2 = Math.abs(signedArea);
+  if (areaPx2 < 100) {
+    return {
+      valid: false,
+      centroidPx: { x: 0, y: 0 },
+      areaPx2,
+      reason: 'Near-zero or collinear visual polygon area.',
+    };
+  }
+
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < n; i++) {
+    const p0 = imgPts[i];
+    const p1 = imgPts[(i + 1) % n];
+    const f = p0.x * p1.y - p1.x * p0.y;
+    cx += (p0.x + p1.x) * f;
+    cy += (p0.y + p1.y) * f;
+  }
+  cx /= 6 * signedArea;
+  cy /= 6 * signedArea;
+
+  return {
+    valid: true,
+    centroidPx: { x: cx, y: cy },
+    areaPx2,
+  };
+}
+
+/**
+ * Converts browser client coordinates inside an `object-contain` canvas element
+ * into intrinsic video-frame pixel coordinates `(0..videoWidth, 0..videoHeight)`.
+ * Returns `null` if the click falls inside letterbox margins outside the video frame.
+ */
+export function clientPointToVideoImageCoords(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  videoWidth: number,
+  videoHeight: number
+): Point2D | null {
+  if (rect.width <= 0 || rect.height <= 0 || videoWidth <= 0 || videoHeight <= 0) {
+    return null;
+  }
+  const scale = Math.min(rect.width / videoWidth, rect.height / videoHeight);
+  const contentW = videoWidth * scale;
+  const contentH = videoHeight * scale;
+  const offsetX = rect.left + (rect.width - contentW) / 2;
+  const offsetY = rect.top + (rect.height - contentH) / 2;
+
+  const u = ((clientX - offsetX) / contentW) * videoWidth;
+  const v = ((clientY - offsetY) / contentH) * videoHeight;
+  if (u < 0 || u > videoWidth || v < 0 || v > videoHeight) {
+    return null;
+  }
+  return { x: u, y: v };
+}

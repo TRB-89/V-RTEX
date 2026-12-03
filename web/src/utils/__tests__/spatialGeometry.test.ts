@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
+  analyzeImagePolygon,
   analyzePolygonMm,
+  clientPointToVideoImageCoords,
   computePlanarHomography,
   computeRectangularHomography,
   applyHomography,
@@ -154,5 +156,39 @@ describe('VØRTEX Spatial Planar Geometry', () => {
       { x: 0, y: 1000 },
     ]);
     expect(dup.valid).toBe(false);
+  });
+
+  it('validates uncalibrated image polygons and maps object-contain fullscreen clicks accurately', () => {
+    const validImg = analyzeImagePolygon([
+      { x: 100, y: 100 },
+      { x: 300, y: 100 },
+      { x: 300, y: 250 },
+      { x: 100, y: 250 },
+    ]);
+    expect(validImg.valid).toBe(true);
+    expect(validImg.centroidPx.x).toBeCloseTo(200, 4);
+    expect(validImg.centroidPx.y).toBeCloseTo(175, 4);
+
+    const bowtieImg = analyzeImagePolygon([
+      { x: 100, y: 100 },
+      { x: 300, y: 250 },
+      { x: 300, y: 100 },
+      { x: 100, y: 250 },
+    ]);
+    expect(bowtieImg.valid).toBe(false);
+
+    // 1920x1080 fullscreen viewport containing 640x480 (4:3) video -> 1440x1080 centered content (240px left/right bars)
+    const rect = { left: 0, top: 0, width: 1920, height: 1080 };
+    // Click inside left letterbox bar -> null
+    expect(clientPointToVideoImageCoords(100, 540, rect, 640, 480)).toBeNull();
+    // Click exact center -> (320, 240)
+    const center = clientPointToVideoImageCoords(960, 540, rect, 640, 480);
+    expect(center).not.toBeNull();
+    expect(center!.x).toBeCloseTo(320, 4);
+    expect(center!.y).toBeCloseTo(240, 4);
+    // Click top-left of active video content (240, 0) -> (0, 0)
+    const topLeft = clientPointToVideoImageCoords(240, 0, rect, 640, 480);
+    expect(topLeft!.x).toBeCloseTo(0, 4);
+    expect(topLeft!.y).toBeCloseTo(0, 4);
   });
 });
