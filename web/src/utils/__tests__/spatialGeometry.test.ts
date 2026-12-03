@@ -1,10 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import {
   computePlanarHomography,
+  computeRectangularHomography,
   applyHomography,
   computePlanarDistanceMm,
   computePlanarPolygonMetrics,
   convertMmToUnits,
+  normalizedLandmarkToImageCoords,
+  validateRectangleCornersMm,
 } from '../spatialGeometry';
 
 describe('VØRTEX Spatial Planar Geometry', () => {
@@ -56,5 +59,43 @@ describe('VØRTEX Spatial Planar Geometry', () => {
     const metrics = computePlanarPolygonMetrics(rectMm);
     expect(metrics.areaM2).toBeCloseTo(20, 6);
     expect(metrics.perimeterM).toBeCloseTo(18, 6);
+  });
+
+  it('calibrates A4 rectangular reference and converts mirrored landmarks', () => {
+    const a4Px = [
+      { x: 100, y: 100 },
+      { x: 310, y: 100 },
+      { x: 310, y: 397 },
+      { x: 100, y: 397 },
+    ];
+    const hom = computeRectangularHomography(a4Px, 210, 297);
+    expect(hom.valid).toBe(true);
+
+    const pUnmirrored = normalizedLandmarkToImageCoords({ x: 0.25, y: 0.5 }, 640, 480, false);
+    expect(pUnmirrored).toEqual({ x: 160, y: 240 });
+
+    const pMirrored = normalizedLandmarkToImageCoords({ x: 0.25, y: 0.5 }, 640, 480, true);
+    expect(pMirrored).toEqual({ x: 480, y: 240 });
+  });
+
+  it('validates planar rectangle geometry and rejects skewed quads', () => {
+    const good = validateRectangleCornersMm([
+      { x: 0, y: 0 },
+      { x: 3000, y: 0 },
+      { x: 3000, y: 2000 },
+      { x: 0, y: 2000 },
+    ]);
+    expect(good.valid).toBe(true);
+    expect(good.lengthM).toBeCloseTo(3.0, 4);
+    expect(good.widthM).toBeCloseTo(2.0, 4);
+    expect(good.areaM2).toBeCloseTo(6.0, 4);
+
+    const bad = validateRectangleCornersMm([
+      { x: 0, y: 0 },
+      { x: 3000, y: 0 },
+      { x: 1000, y: 2000 },
+      { x: 0, y: 2000 },
+    ]);
+    expect(bad.valid).toBe(false);
   });
 });

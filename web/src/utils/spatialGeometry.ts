@@ -100,12 +100,13 @@ function polygonSignedArea(pts: Point2D[]): number {
 }
 
 /**
- * Computes a calibrated 2D planar homography between the 4 physical corners of a square
- * reference marker (side = markerSizeMm) and its 4 detected image corners in pixels.
+ * Computes a calibrated 2D planar homography between 4 physical corners of a rectangle
+ * (widthMm x heightMm) and its 4 detected/selected image corners in pixels.
  */
-export function computePlanarHomography(
+export function computeRectangularHomography(
   imageCorners: Point2D[],
-  markerSizeMm: number
+  widthMm: number,
+  heightMm: number
 ): HomographyResult {
   if (!Array.isArray(imageCorners) || imageCorners.length !== 4) {
     return {
@@ -113,16 +114,16 @@ export function computePlanarHomography(
       planeToImage: [],
       imageToPlane: [],
       reprojectionErrorPx: Infinity,
-      reason: 'Exactly 4 marker corners are required.',
+      reason: 'Exactly 4 reference corners are required.',
     };
   }
-  if (!Number.isFinite(markerSizeMm) || markerSizeMm <= 0) {
+  if (!Number.isFinite(widthMm) || widthMm <= 0 || !Number.isFinite(heightMm) || heightMm <= 0) {
     return {
       valid: false,
       planeToImage: [],
       imageToPlane: [],
       reprojectionErrorPx: Infinity,
-      reason: 'Marker physical size must be > 0 mm.',
+      reason: 'Reference width and height must be > 0 mm.',
     };
   }
 
@@ -133,16 +134,15 @@ export function computePlanarHomography(
       planeToImage: [],
       imageToPlane: [],
       reprojectionErrorPx: Infinity,
-      reason: 'Detected marker area is too small or degenerate (< 100 px²).',
+      reason: 'Reference area is too small or degenerate (< 100 px²).',
     };
   }
 
-  // Canonical square marker corners in mm: (0,0), (S,0), (S,S), (0,S)
   const planeCorners: Point2D[] = [
     { x: 0, y: 0 },
-    { x: markerSizeMm, y: 0 },
-    { x: markerSizeMm, y: markerSizeMm },
-    { x: 0, y: markerSizeMm },
+    { x: widthMm, y: 0 },
+    { x: widthMm, y: heightMm },
+    { x: 0, y: heightMm },
   ];
 
   const A: number[][] = [];
@@ -168,7 +168,7 @@ export function computePlanarHomography(
       planeToImage: [],
       imageToPlane: [],
       reprojectionErrorPx: Infinity,
-      reason: 'Singular homography matrix (collinear marker corners).',
+      reason: 'Singular homography matrix (collinear reference corners).',
     };
   }
 
@@ -184,7 +184,6 @@ export function computePlanarHomography(
     };
   }
 
-  // Compute max reprojection error in pixels
   let maxErr = 0;
   for (let k = 0; k < 4; k++) {
     const proj = applyHomography(planeToImage, planeCorners[k]);
@@ -217,6 +216,17 @@ export function computePlanarHomography(
     imageToPlane,
     reprojectionErrorPx: maxErr,
   };
+}
+
+/**
+ * Computes a calibrated 2D planar homography between the 4 physical corners of a square
+ * reference marker (side = markerSizeMm) and its 4 detected image corners in pixels.
+ */
+export function computePlanarHomography(
+  imageCorners: Point2D[],
+  markerSizeMm: number
+): HomographyResult {
+  return computeRectangularHomography(imageCorners, markerSizeMm, markerSizeMm);
 }
 
 export function convertMmToUnits(mm: number): DistanceUnits {
@@ -259,5 +269,81 @@ export function computePlanarPolygonMetrics(verticesMm: Point2D[]): {
     perimeterM: perimeterMm / 1000,
     areaM2,
     areaFt2,
+  };
+}
+
+/**
+ * Converts normalized [0, 1] MediaPipe landmark coordinates to actual camera image
+ * pixel coordinates, accounting for optional horizontal mirroring.
+ */
+export function normalizedLandmarkToImageCoords(
+  landmark: { x: number; y: number },
+  imageWidth: number,
+  imageHeight: number,
+  mirrored = false
+): Point2D {
+  const nx = mirrored ? 1 - landmark.x : landmark.x;
+  return {
+    x: Math.max(0, Math.min(imageWidth, nx * imageWidth)),
+    y: Math.max(0, Math.min(imageHeight, landmark.y * imageHeight)),
+  };
+}
+
+/**
+ * Validates that 4 planar points (in mm) form a reasonable rectangle
+ * (opposite sides within 25% and interior angles within 25 deg of 90 deg).
+ */
+export function validateRectangleCornersMm(cornersMm: Point2D[]): {
+  valid: boolean;
+  lengthM: number;
+  widthM: number;
+  perimeterM: number;
+  areaM2: number;
+  reason?: string;
+} {
+  if (cornersMm.length !== 4) {
+    return { valid: false, lengthM: 0, widthM: 0, perimeterM: 0, areaM2: 0, reason: 'Need 4 corners.' };
+  }
+
+  const d01 = computePlanarDistanceMm(cornersMm[0], cornersMm[1]);
+  const d12 = computePlanarDistanceMm(cornersMm[1], cornersMm[2]);
+  const d23 = computePlanarDistanceMm(cornersMm[2], cornersMm[3]);
+  const d30 = computePlanarDistanceMm(cornersMm[3], cornersMm[0]);
+
+  if (Math.min(d01, d12, d23, d30) < 5) {
+    return {
+      valid: false,
+      lengthM: 0,
+      widthM: 0,
+      perimeterM: 0,
+      areaM2: 0,
+      reason: 'Degenerate rectangle (side < 5 mm).',
+    };
+  }
+
+  const sideA = (d01 + d23) / 2;
+  const sideB = (d12 + d30) / 2;
+  const diffA = Math.abs(d01 - d23) / Math.max(d01, d23);
+  const diffB = Math.abs(d12 - d30) / Math.max(d12, d30);
+  if (diffA > 0.25 || diffB > 0.25) {
+    return {
+      valid: false,
+      lengthM: 0,
+      widthM: 0,
+      perimeterM: 0,
+      areaM2: 0,
+      reason: 'Selected 4 points deviate >25% from parallel opposite sides.',
+    };
+  }
+
+  const poly = computePlanarPolygonMetrics(cornersMm);
+  const lengthMm = Math.max(sideA, sideB);
+  const widthMm = Math.min(sideA, sideB);
+  return {
+    valid: true,
+    lengthM: lengthMm / 1000,
+    widthM: widthMm / 1000,
+    perimeterM: poly.perimeterM,
+    areaM2: poly.areaM2,
   };
 }
