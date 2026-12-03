@@ -175,3 +175,195 @@ export class GestureStateMachine {
     this.holdTriggered = false;
   }
 }
+
+export type HandSide = 'Left' | 'Right';
+
+export type DualHandStatus =
+  | 'NO HANDS DETECTED'
+  | 'LEFT HAND TRACKED'
+  | 'RIGHT HAND TRACKED'
+  | '2 HANDS TRACKED';
+
+export interface TrackedHandOutput {
+  side: HandSide;
+  detected: boolean;
+  landmarks: HandLandmark[];
+  gesture: GestureType;
+  action: GestureEventResult['action'];
+  confidence: number;
+  cursorNorm: { x: number; y: number } | null;
+}
+
+export interface DualHandFrameResult {
+  left: TrackedHandOutput;
+  right: TrackedHandOutput;
+  status: DualHandStatus;
+  captureOrder: HandSide[];
+}
+
+interface HandSlot {
+  smoother: LandmarkSmoother;
+  sm: GestureStateMachine;
+  lastWrist: { x: number; y: number } | null;
+}
+
+/**
+ * Maintains independent smoothing, pinch hysteresis, cooldowns, and spatial
+ * identity continuity for Left and Right hands simultaneously.
+ */
+export class DualHandTracker {
+  private slots: Record<HandSide, HandSlot>;
+
+  constructor(options?: {
+    alpha?: number;
+    pinchCooldownMs?: number;
+    confirmHoldMs?: number;
+    resetHoldMs?: number;
+  }) {
+    const alpha = options?.alpha ?? 0.45;
+    this.slots = {
+      Left: {
+        smoother: new LandmarkSmoother(alpha),
+        sm: new GestureStateMachine(options),
+        lastWrist: null,
+      },
+      Right: {
+        smoother: new LandmarkSmoother(alpha),
+        sm: new GestureStateMachine(options),
+        lastWrist: null,
+      },
+    };
+  }
+
+  private emptyOutput(side: HandSide): TrackedHandOutput {
+    return {
+      side,
+      detected: false,
+      landmarks: [],
+      gesture: 'NONE',
+      action: 'NONE',
+      confidence: 0,
+      cursorNorm: null,
+    };
+  }
+
+  update(
+    rawLandmarks: HandLandmark[][],
+    rawHandednesses: Array<Array<{ categoryName?: string; score?: number }>> | undefined,
+    mirrored: boolean,
+    nowMs: number
+  ): DualHandFrameResult {
+    const assigned = new Map<HandSide, { lms: HandLandmark[]; conf: number }>();
+
+    if (rawLandmarks.length === 1) {
+      const cat = rawHandednesses?.[0]?.[0]?.categoryName;
+      const conf = rawHandednesses?.[0]?.[0]?.score ?? 0.9;
+      let side: HandSide = cat === 'Left' || cat === 'Right' ? cat : 'Right';
+      if (mirrored) side = side === 'Left' ? 'Right' : 'Left';
+      assigned.set(side, { lms: rawLandmarks[0], conf });
+    } else if (rawLandmarks.length >= 2) {
+      const cat0 = rawHandednesses?.[0]?.[0]?.categoryName;
+      const cat1 = rawHandednesses?.[1]?.[0]?.categoryName;
+      const conf0 = rawHandednesses?.[0]?.[0]?.score ?? 0.9;
+      const conf1 = rawHandednesses?.[1]?.[0]?.score ?? 0.9;
+
+      let s0: HandSide = cat0 === 'Left' || cat0 === 'Right' ? cat0 : 'Left';
+      let s1: HandSide = cat1 === 'Left' || cat1 === 'Right' ? cat1 : 'Right';
+      if (mirrored) {
+        s0 = s0 === 'Left' ? 'Right' : 'Left';
+        s1 = s1 === 'Left' ? 'Right' : 'Left';
+      }
+
+      if (s0 !== s1) {
+        assigned.set(s0, { lms: rawLandmarks[0], conf: conf0 });
+        assigned.set(s1, { lms: rawLandmarks[1], conf: conf1 });
+      } else {
+        // Spatial continuity disambiguation when MediaPipe assigns identical labels
+        const w0 = rawLandmarks[0][0];
+        const w1 = rawLandmarks[1][0];
+        const prevL = this.slots.Left.lastWrist;
+        const prevR = this.slots.Right.lastWrist;
+        if (prevL && prevR && w0 && w1) {
+          const d0L = Math.hypot(w0.x - prevL.x, w0.y - prevL.y);
+          const d1L = Math.hypot(w1.x - prevL.x, w1.y - prevL.y);
+          if (d0L <= d1L) {
+            assigned.set('Left', { lms: rawLandmarks[0], conf: conf0 });
+            assigned.set('Right', { lms: rawLandmarks[1], conf: conf1 });
+          } else {
+            assigned.set('Right', { lms: rawLandmarks[0], conf: conf0 });
+            assigned.set('Left', { lms: rawLandmarks[1], conf: conf1 });
+          }
+        } else {
+          // Deterministic fallback by horizontal screen position
+          const x0 = mirrored ? 1 - (w0?.x ?? 0.5) : (w0?.x ?? 0.5);
+          const x1 = mirrored ? 1 - (w1?.x ?? 0.5) : (w1?.x ?? 0.5);
+          if (x0 <= x1) {
+            assigned.set('Left', { lms: rawLandmarks[0], conf: conf0 });
+            assigned.set('Right', { lms: rawLandmarks[1], conf: conf1 });
+          } else {
+            assigned.set('Right', { lms: rawLandmarks[0], conf: conf0 });
+            assigned.set('Left', { lms: rawLandmarks[1], conf: conf1 });
+          }
+        }
+      }
+    }
+
+    const outputs: Record<HandSide, TrackedHandOutput> = {
+      Left: this.emptyOutput('Left'),
+      Right: this.emptyOutput('Right'),
+    };
+    const captureOrder: HandSide[] = [];
+
+    (['Left', 'Right'] as HandSide[]).forEach((side) => {
+      const slot = this.slots[side];
+      const entry = assigned.get(side);
+      if (!entry || entry.lms.length < 21) {
+        slot.smoother.reset();
+        slot.sm.reset();
+        slot.lastWrist = null;
+        return;
+      }
+
+      const smoothed = slot.smoother.smooth(entry.lms);
+      slot.lastWrist = { x: smoothed[0].x, y: smoothed[0].y };
+      const ev = slot.sm.update(smoothed, nowMs);
+      if (ev.action === 'CAPTURE_POINT') {
+        captureOrder.push(side);
+      }
+
+      outputs[side] = {
+        side,
+        detected: true,
+        landmarks: smoothed,
+        gesture: ev.gesture,
+        action: ev.action,
+        confidence: entry.conf,
+        cursorNorm: { x: smoothed[8].x, y: smoothed[8].y },
+      };
+    });
+
+    let status: DualHandStatus = 'NO HANDS DETECTED';
+    if (outputs.Left.detected && outputs.Right.detected) {
+      status = '2 HANDS TRACKED';
+    } else if (outputs.Left.detected) {
+      status = 'LEFT HAND TRACKED';
+    } else if (outputs.Right.detected) {
+      status = 'RIGHT HAND TRACKED';
+    }
+
+    return {
+      left: outputs.Left,
+      right: outputs.Right,
+      status,
+      captureOrder,
+    };
+  }
+
+  reset() {
+    (['Left', 'Right'] as HandSide[]).forEach((side) => {
+      this.slots[side].smoother.reset();
+      this.slots[side].sm.reset();
+      this.slots[side].lastWrist = null;
+    });
+  }
+}

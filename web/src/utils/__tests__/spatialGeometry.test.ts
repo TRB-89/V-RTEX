@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  analyzePolygonMm,
   computePlanarHomography,
   computeRectangularHomography,
   applyHomography,
@@ -97,5 +98,61 @@ describe('VØRTEX Spatial Planar Geometry', () => {
       { x: 0, y: 2000 },
     ]);
     expect(bad.valid).toBe(false);
+  });
+
+  it('analyzes known 2000x1000mm quadrilateral, reversed ordering, irregular quad, and rejects self-intersection', () => {
+    // Known test geometry: A=(0,0), B=(2000,0), C=(2000,1000), D=(0,1000)
+    const known = analyzePolygonMm([
+      { x: 0, y: 0 },
+      { x: 2000, y: 0 },
+      { x: 2000, y: 1000 },
+      { x: 0, y: 1000 },
+    ]);
+    expect(known.valid).toBe(true);
+    expect(known.areaM2).toBeCloseTo(2.0, 6);
+    expect(known.perimeterM).toBeCloseTo(6.0, 6);
+    expect(known.edgeLengthsMm).toEqual([2000, 1000, 2000, 1000]);
+    expect(known.centroidMm.x).toBeCloseTo(1000, 4);
+    expect(known.centroidMm.y).toBeCloseTo(500, 4);
+
+    // Reversed vertex ordering
+    const reversed = analyzePolygonMm([
+      { x: 0, y: 1000 },
+      { x: 2000, y: 1000 },
+      { x: 2000, y: 0 },
+      { x: 0, y: 0 },
+    ]);
+    expect(reversed.valid).toBe(true);
+    expect(reversed.areaM2).toBeCloseTo(2.0, 6);
+    expect(reversed.perimeterM).toBeCloseTo(6.0, 6);
+
+    // Irregular quadrilateral (trapezoid): not reported as rectangle
+    const irregular = analyzePolygonMm([
+      { x: 0, y: 0 },
+      { x: 3000, y: 0 },
+      { x: 2000, y: 1000 },
+      { x: 0, y: 1000 },
+    ]);
+    expect(irregular.valid).toBe(true);
+    expect(irregular.areaM2).toBeCloseTo(2.5, 6);
+    expect(irregular.rectangleFit).toBeNull();
+
+    // Self-intersecting bowtie rejected
+    const bowtie = analyzePolygonMm([
+      { x: 0, y: 0 },
+      { x: 2000, y: 1000 },
+      { x: 2000, y: 0 },
+      { x: 0, y: 1000 },
+    ]);
+    expect(bowtie.valid).toBe(false);
+
+    // Duplicate vertices rejected
+    const dup = analyzePolygonMm([
+      { x: 0, y: 0 },
+      { x: 1, y: 1 },
+      { x: 2000, y: 0 },
+      { x: 0, y: 1000 },
+    ]);
+    expect(dup.valid).toBe(false);
   });
 });

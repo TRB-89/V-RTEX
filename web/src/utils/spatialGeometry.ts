@@ -347,3 +347,125 @@ export function validateRectangleCornersMm(cornersMm: Point2D[]): {
     areaM2: poly.areaM2,
   };
 }
+
+function segmentsIntersect(a: Point2D, b: Point2D, c: Point2D, d: Point2D): boolean {
+  const cross = (p: Point2D, q: Point2D, r: Point2D) =>
+    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+  const d1 = cross(c, d, a);
+  const d2 = cross(c, d, b);
+  const d3 = cross(a, b, c);
+  const d4 = cross(a, b, d);
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+export interface PolygonAnalysisResult {
+  valid: boolean;
+  edgeLengthsMm: number[];
+  perimeterM: number;
+  areaMm2: number;
+  areaCm2: number;
+  areaM2: number;
+  areaFt2: number;
+  centroidMm: Point2D;
+  rectangleFit: { valid: boolean; lengthM: number; widthM: number } | null;
+  reason?: string;
+}
+
+/**
+ * Validates and analyzes an arbitrary planar polygon (in mm):
+ * rejects duplicate vertices, self-intersections, and near-zero areas.
+ */
+export function analyzePolygonMm(verticesMm: Point2D[]): PolygonAnalysisResult {
+  const empty: PolygonAnalysisResult = {
+    valid: false,
+    edgeLengthsMm: [],
+    perimeterM: 0,
+    areaMm2: 0,
+    areaCm2: 0,
+    areaM2: 0,
+    areaFt2: 0,
+    centroidMm: { x: 0, y: 0 },
+    rectangleFit: null,
+  };
+
+  if (verticesMm.length < 3) {
+    return { ...empty, reason: 'At least 3 vertices are required.' };
+  }
+
+  // Reject duplicate vertices (< 5 mm)
+  for (let i = 0; i < verticesMm.length; i++) {
+    for (let j = i + 1; j < verticesMm.length; j++) {
+      if (computePlanarDistanceMm(verticesMm[i], verticesMm[j]) < 5) {
+        return { ...empty, reason: 'Duplicate or overlapping vertices detected (< 5 mm).' };
+      }
+    }
+  }
+
+  // Reject self-intersecting edges
+  const n = verticesMm.length;
+  for (let i = 0; i < n; i++) {
+    const a = verticesMm[i];
+    const b = verticesMm[(i + 1) % n];
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue; // adjacent closing edge
+      const c = verticesMm[j];
+      const d = verticesMm[(j + 1) % n];
+      if (segmentsIntersect(a, b, c, d)) {
+        return {
+          ...empty,
+          reason: 'Self-intersecting polygon detected. Place points sequentially around the boundary.',
+        };
+      }
+    }
+  }
+
+  const edgeLengthsMm: number[] = [];
+  for (let i = 0; i < n; i++) {
+    edgeLengthsMm.push(computePlanarDistanceMm(verticesMm[i], verticesMm[(i + 1) % n]));
+  }
+
+  const poly = computePlanarPolygonMetrics(verticesMm);
+  const areaMm2 = poly.areaM2 * 1_000_000;
+  if (poly.areaM2 < 1e-4) {
+    return { ...empty, reason: 'Near-zero or collinear polygon area (< 1 cm²).' };
+  }
+
+  // Exact polygon centroid
+  const signedArea = polygonSignedArea(verticesMm);
+  let cx = 0;
+  let cy = 0;
+  if (Math.abs(signedArea) > 1e-6) {
+    for (let i = 0; i < n; i++) {
+      const p0 = verticesMm[i];
+      const p1 = verticesMm[(i + 1) % n];
+      const f = p0.x * p1.y - p1.x * p0.y;
+      cx += (p0.x + p1.x) * f;
+      cy += (p0.y + p1.y) * f;
+    }
+    cx /= 6 * signedArea;
+    cy /= 6 * signedArea;
+  } else {
+    cx = verticesMm.reduce((s, p) => s + p.x, 0) / n;
+    cy = verticesMm.reduce((s, p) => s + p.y, 0) / n;
+  }
+
+  let rectangleFit: PolygonAnalysisResult['rectangleFit'] = null;
+  if (n === 4) {
+    const rect = validateRectangleCornersMm(verticesMm);
+    if (rect.valid) {
+      rectangleFit = { valid: true, lengthM: rect.lengthM, widthM: rect.widthM };
+    }
+  }
+
+  return {
+    valid: true,
+    edgeLengthsMm,
+    perimeterM: poly.perimeterM,
+    areaMm2,
+    areaCm2: areaMm2 / 100,
+    areaM2: poly.areaM2,
+    areaFt2: poly.areaFt2,
+    centroidMm: { x: cx, y: cy },
+    rectangleFit,
+  };
+}

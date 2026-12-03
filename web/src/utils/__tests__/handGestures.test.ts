@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   classifyHandGesture,
   computeNormalizedPinchRatio,
+  DualHandTracker,
   GestureStateMachine,
   LandmarkSmoother,
   type HandLandmark,
@@ -113,5 +114,56 @@ describe('VØRTEX Hand Gesture Engine', () => {
     expect(smoother.smooth(l1)[0].x).toBe(0);
     expect(smoother.smooth(l2)[0].x).toBeCloseTo(0.5, 5);
     expect(smoother.smooth(l2)[0].x).toBeCloseTo(0.75, 5);
+  });
+
+  it('tracks both hands independently with simultaneous pinch and non-blocking cooldowns', () => {
+    const tracker = new DualHandTracker({ alpha: 1.0, pinchCooldownMs: 600 });
+
+    const leftPoint = makeBaseHand();
+    leftPoint[6] = { x: 0.25, y: 0.40, z: 0 }; leftPoint[8] = { x: 0.25, y: 0.25, z: 0 };
+
+    const rightPinch = makeBaseHand();
+    rightPinch[8] = { x: 0.75, y: 0.25, z: 0 }; rightPinch[4] = { x: 0.77, y: 0.25, z: 0 };
+
+    // Both hands present, Right pinches
+    const r1 = tracker.update(
+      [leftPoint, rightPinch],
+      [[{ categoryName: 'Left', score: 0.95 }], [{ categoryName: 'Right', score: 0.92 }]],
+      false,
+      1000
+    );
+    expect(r1.status).toBe('2 HANDS TRACKED');
+    expect(r1.captureOrder).toEqual(['Right']);
+
+    // 100ms later (inside Right's 600ms cooldown), Left pinches -> MUST NOT be blocked by Right!
+    const leftPinch = makeBaseHand();
+    leftPinch[8] = { x: 0.25, y: 0.25, z: 0 }; leftPinch[4] = { x: 0.27, y: 0.25, z: 0 };
+    const r2 = tracker.update(
+      [leftPinch, rightPinch],
+      [[{ categoryName: 'Left', score: 0.95 }], [{ categoryName: 'Right', score: 0.92 }]],
+      false,
+      1100
+    );
+    expect(r2.captureOrder).toEqual(['Left']);
+
+    // One hand leaves -> continues tracking remaining hand
+    const r3 = tracker.update([leftPoint], [[{ categoryName: 'Left', score: 0.95 }]], false, 1200);
+    expect(r3.status).toBe('LEFT HAND TRACKED');
+    expect(r3.right.detected).toBe(false);
+
+    // Release both, then simultaneous two-hand pinch
+    tracker.update(
+      [leftPoint, leftPoint],
+      [[{ categoryName: 'Left', score: 0.9 }], [{ categoryName: 'Right', score: 0.9 }]],
+      false,
+      2000
+    );
+    const r4 = tracker.update(
+      [leftPinch, rightPinch],
+      [[{ categoryName: 'Left', score: 0.9 }], [{ categoryName: 'Right', score: 0.9 }]],
+      false,
+      2100
+    );
+    expect(r4.captureOrder).toEqual(['Left', 'Right']);
   });
 });

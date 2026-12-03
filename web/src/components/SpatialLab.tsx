@@ -8,8 +8,6 @@ import {
   Pentagon,
   Square,
   Home,
-  RotateCcw,
-  Undo2,
   Check,
   Download,
   Cpu,
@@ -20,27 +18,29 @@ import {
   Hand,
   Eye,
   FlipHorizontal2,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import { SolverApiClient } from '../api/client';
 import type { SolverResult } from '../types/solver';
 import {
+  analyzePolygonMm,
   applyHomography,
   computePlanarDistanceMm,
   computePlanarHomography,
   computeRectangularHomography,
-  computePlanarPolygonMetrics,
   convertMmToUnits,
   normalizedLandmarkToImageCoords,
-  validateRectangleCornersMm,
   type HomographyResult,
   type Point2D,
 } from '../utils/spatialGeometry';
 import {
+  DualHandTracker,
   HAND_CONNECTIONS,
-  GestureStateMachine,
-  LandmarkSmoother,
-  type GestureType,
+  type DualHandFrameResult,
+  type DualHandStatus,
   type HandLandmark,
+  type HandSide,
 } from '../utils/handGestures';
 import {
   DEMO_ROOM_PRESET,
@@ -67,16 +67,11 @@ interface SpatialLabProps {
   apiStatus: 'checking' | 'online' | 'offline';
 }
 
-type MeasureMode = 'distance' | 'rectangle' | 'polygon' | 'room';
+type MeasureMode = 'distance' | 'four_point_area' | 'polygon' | 'room';
 type CalibrationMode = 'hiro' | 'manual_rect';
 type MaterialCategory = 'tiles' | 'paint' | 'concrete';
+type DisplayUnit = 'm' | 'cm' | 'mm' | 'ft';
 type TrackingState = 'IDLE' | 'CALIBRATION REQUIRED' | 'TRACKING ACTIVE' | 'TRACKING LOST';
-type HandTrackingState =
-  | 'IDLE'
-  | 'SEARCHING FOR HAND'
-  | 'HAND DETECTED'
-  | 'GESTURE TRACKING ACTIVE'
-  | 'HAND TRACKING LOST';
 
 interface ConfirmedMeasurement {
   id: string;
@@ -86,11 +81,27 @@ interface ConfirmedMeasurement {
   widthM?: number;
   areaM2?: number;
   perimeterM?: number;
+  isIrregularPolygon?: boolean;
   timestamp: string;
 }
 
+function formatLength(mm: number, unit: DisplayUnit): string {
+  if (unit === 'mm') return `${mm.toFixed(0)} mm`;
+  if (unit === 'cm') return `${(mm / 10).toFixed(1)} cm`;
+  if (unit === 'ft') return `${(mm / 304.8).toFixed(2)} ft`;
+  return `${(mm / 1000).toFixed(3)} m`;
+}
+
+function formatArea(areaM2: number, unit: DisplayUnit): string {
+  if (unit === 'mm') return `${(areaM2 * 1_000_000).toFixed(0)} mm²`;
+  if (unit === 'cm') return `${(areaM2 * 10_000).toFixed(1)} cm²`;
+  if (unit === 'ft') return `${(areaM2 * 10.7639104167).toFixed(2)} ft²`;
+  return `${areaM2.toFixed(3)} m²`;
+}
+
 export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
-  // Camera & Vision refs
+  // DOM & Vision refs
+  const fullscreenHostRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -99,45 +110,48 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
   const handLandmarkerRef = useRef<HandLandmarker | null>(null);
   const latestHomographyRef = useRef<HomographyResult | null>(null);
   const hadMarkerRef = useRef<boolean>(false);
-  const hadHandRef = useRef<boolean>(false);
-
-  // Smoothers & Gesture State Machine
-  const smoother1Ref = useRef(new LandmarkSmoother(0.45));
-  const smoother2Ref = useRef(new LandmarkSmoother(0.45));
-  const gestureSmRef = useRef(new GestureStateMachine());
+  const dualTrackerRef = useRef(new DualHandTracker({ pinchCooldownMs: 600, confirmHoldMs: 450, resetHoldMs: 800 }));
+  const pulseUntilRef = useRef<number>(0);
 
   const webcamSupported = useMemo(() => detectWebcamARAvailability(), []);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [isFullscreenAR, setIsFullscreenAR] = useState(false);
 
   // Calibration state
   const [calibrationMode, setCalibrationMode] = useState<CalibrationMode>('hiro');
   const [markerSizeMm, setMarkerSizeMm] = useState<number>(100);
-  const [rectRefWidthMm, setRectRefWidthMm] = useState<number>(210); // A4 width
-  const [rectRefHeightMm, setRectRefHeightMm] = useState<number>(297); // A4 height
+  const [rectRefWidthMm, setRectRefWidthMm] = useState<number>(210);
+  const [rectRefHeightMm, setRectRefHeightMm] = useState<number>(297);
   const [manualCornersPx, setManualCornersPx] = useState<Point2D[]>([]);
   const [trackingState, setTrackingState] = useState<TrackingState>('IDLE');
   const [reprojErrorPx, setReprojErrorPx] = useState<number | null>(null);
 
-  // Hand Tracking & Gesture Toggles
+  // Dual-Hand Tracking & Gesture Toggles
   const [handTrackingEnabled, setHandTrackingEnabled] = useState<boolean>(true);
   const [gestureControlEnabled, setGestureControlEnabled] = useState<boolean>(true);
   const [showSkeleton, setShowSkeleton] = useState<boolean>(true);
   const [mirrorVideo, setMirrorVideo] = useState<boolean>(true);
-  const [twoHandMode, setTwoHandMode] = useState<boolean>(false);
-  const [handState, setHandState] = useState<HandTrackingState>('IDLE');
-  const [handConfidence, setHandConfidence] = useState<number>(0);
-  const [activeGesture, setActiveGesture] = useState<GestureType>('NONE');
+  const [dualHandStatus, setDualHandStatus] = useState<DualHandStatus>('NO HANDS DETECTED');
+  const [leftInfo, setLeftInfo] = useState<{ detected: boolean; gesture: string; conf: number }>({
+    detected: false,
+    gesture: 'NONE',
+    conf: 0,
+  });
+  const [rightInfo, setRightInfo] = useState<{ detected: boolean; gesture: string; conf: number }>({
+    detected: false,
+    gesture: 'NONE',
+    conf: 0,
+  });
   const [handDelegate, setHandDelegate] = useState<string>('NONE');
 
-  // Refs for animation loop access without re-renders
+  // Refs for animation loop
   const handEnabledRef = useRef(handTrackingEnabled);
   const gestureEnabledRef = useRef(gestureControlEnabled);
   const showSkeletonRef = useRef(showSkeleton);
   const mirrorRef = useRef(mirrorVideo);
-  const twoHandRef = useRef(twoHandMode);
   const calibModeRef = useRef(calibrationMode);
   const manualCornersRef = useRef<Point2D[]>([]);
 
@@ -145,18 +159,26 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
   useEffect(() => { gestureEnabledRef.current = gestureControlEnabled; }, [gestureControlEnabled]);
   useEffect(() => { showSkeletonRef.current = showSkeleton; }, [showSkeleton]);
   useEffect(() => { mirrorRef.current = mirrorVideo; }, [mirrorVideo]);
-  useEffect(() => { twoHandRef.current = twoHandMode; }, [twoHandMode]);
   useEffect(() => { calibModeRef.current = calibrationMode; }, [calibrationMode]);
   useEffect(() => { manualCornersRef.current = manualCornersPx; }, [manualCornersPx]);
 
   // Measurement State
-  const [measureMode, setMeasureMode] = useState<MeasureMode>('distance');
+  const [measureMode, setMeasureMode] = useState<MeasureMode>('four_point_area');
+  const [displayUnit, setDisplayUnit] = useState<DisplayUnit>('m');
   const [pointsMm, setPointsMm] = useState<Point2D[]>([]);
+  const [frozen, setFrozen] = useState<boolean>(false);
   const [history, setHistory] = useState<ConfirmedMeasurement[]>([]);
+  const [overrideFloorAreaM2, setOverrideFloorAreaM2] = useState<number | null>(null);
+
   const pointsMmRef = useRef<Point2D[]>([]);
-  const measureModeRef = useRef<MeasureMode>('distance');
+  const measureModeRef = useRef<MeasureMode>('four_point_area');
+  const displayUnitRef = useRef<DisplayUnit>('m');
+  const frozenRef = useRef<boolean>(false);
+
   useEffect(() => { pointsMmRef.current = pointsMm; }, [pointsMm]);
   useEffect(() => { measureModeRef.current = measureMode; }, [measureMode]);
+  useEffect(() => { displayUnitRef.current = displayUnit; }, [displayUnit]);
+  useEffect(() => { frozenRef.current = frozen; }, [frozen]);
 
   // Room & Material Estimator state
   const [room, setRoom] = useState<RoomDimensions>(DEMO_ROOM_PRESET);
@@ -187,67 +209,124 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
       .catch(() => {});
   }, [webcamSupported]);
 
-  // Derived metrics for active measurement
+  // Fullscreen & Escape key management (prevents page scrolling while in fullscreen AR)
+  useEffect(() => {
+    if (isFullscreenAR) {
+      document.body.style.overflow = 'hidden';
+    } else {
+      document.body.style.overflow = '';
+    }
+
+    const onFsChange = () => {
+      if (!document.fullscreenElement && isFullscreenAR) {
+        // Native fullscreen exited via browser Escape
+        setIsFullscreenAR(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFullscreenAR) {
+        setIsFullscreenAR(false);
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        }
+      }
+    };
+
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = '';
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFullscreenAR]);
+
+  const enterFullscreenAR = async () => {
+    setIsFullscreenAR(true);
+    const host = fullscreenHostRef.current;
+    if (host && typeof host.requestFullscreen === 'function') {
+      try {
+        await host.requestFullscreen();
+      } catch {
+        // Seamless full-viewport fixed fallback remains active
+      }
+    }
+  };
+
+  const exitFullscreenAR = async () => {
+    setIsFullscreenAR(false);
+    if (document.fullscreenElement) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
+  // Derived measurements
   const distanceUnits = useMemo(() => {
     if ((measureMode !== 'distance' && measureMode !== 'room') || pointsMm.length < 2) return null;
     return convertMmToUnits(computePlanarDistanceMm(pointsMm[0], pointsMm[1]));
   }, [measureMode, pointsMm]);
 
-  const rectangleMetrics = useMemo(() => {
-    if (measureMode !== 'rectangle' || pointsMm.length !== 4) return null;
-    return validateRectangleCornersMm(pointsMm);
+  const polygonAnalysis = useMemo(() => {
+    if ((measureMode !== 'four_point_area' && measureMode !== 'polygon') || pointsMm.length < 3) {
+      return null;
+    }
+    return analyzePolygonMm(pointsMm);
   }, [measureMode, pointsMm]);
 
-  const polygonMetrics = useMemo(() => {
-    if (measureMode !== 'polygon' || pointsMm.length < 3) return null;
-    return computePlanarPolygonMetrics(pointsMm);
-  }, [measureMode, pointsMm]);
+  const fourPointProgressLabel = useMemo(() => {
+    if (measureMode !== 'four_point_area') return null;
+    if (pointsMm.length === 0) return '0/4 — Place first point';
+    if (pointsMm.length === 1) return '1/4 — Place second point';
+    if (pointsMm.length === 2) return '2/4 — Place third point';
+    if (pointsMm.length === 3) return '3/4 — Place final point';
+    if (polygonAnalysis?.valid) return '4/4 — Area captured';
+    return `4/4 — ${polygonAnalysis?.reason || 'Invalid polygon'}`;
+  }, [measureMode, pointsMm.length, polygonAnalysis]);
 
   const confirmActiveMeasurement = useCallback(() => {
     const pts = pointsMmRef.current;
     const mode = measureModeRef.current;
+    const unit = displayUnitRef.current;
+
     if ((mode === 'distance' || mode === 'room') && pts.length >= 2) {
-      const u = convertMmToUnits(computePlanarDistanceMm(pts[0], pts[1]));
+      const distMm = computePlanarDistanceMm(pts[0], pts[1]);
+      setFrozen(true);
       setHistory((prev) => [
         {
           id: `m-${Date.now()}`,
           mode,
-          label: `${u.m.toFixed(3)} m (${u.cm.toFixed(1)} cm / ${u.ft.toFixed(2)} ft)`,
-          lengthM: Number(u.m.toFixed(3)),
+          label: `${formatLength(distMm, unit)} (${(distMm / 1000).toFixed(3)} m)`,
+          lengthM: Number((distMm / 1000).toFixed(3)),
           timestamp: new Date().toLocaleTimeString(),
         },
         ...prev,
       ]);
-    } else if (mode === 'rectangle' && pts.length === 4) {
-      const r = validateRectangleCornersMm(pts);
-      if (r.valid) {
+    } else if ((mode === 'four_point_area' || mode === 'polygon') && pts.length >= 3) {
+      const poly = analyzePolygonMm(pts);
+      if (poly.valid) {
+        setFrozen(true);
         setHistory((prev) => [
           {
             id: `m-${Date.now()}`,
             mode,
-            label: `${r.lengthM.toFixed(2)}m × ${r.widthM.toFixed(2)}m (${r.areaM2.toFixed(2)} m²)`,
-            lengthM: Number(r.lengthM.toFixed(3)),
-            widthM: Number(r.widthM.toFixed(3)),
-            areaM2: Number(r.areaM2.toFixed(3)),
-            perimeterM: Number(r.perimeterM.toFixed(3)),
+            label: `Area: ${formatArea(poly.areaM2, unit)} · Perim: ${formatLength(
+              poly.perimeterM * 1000,
+              unit
+            )}`,
+            lengthM: poly.rectangleFit?.valid ? Number(poly.rectangleFit.lengthM.toFixed(3)) : undefined,
+            widthM: poly.rectangleFit?.valid ? Number(poly.rectangleFit.widthM.toFixed(3)) : undefined,
+            areaM2: Number(poly.areaM2.toFixed(4)),
+            perimeterM: Number(poly.perimeterM.toFixed(3)),
+            isIrregularPolygon: !poly.rectangleFit?.valid,
             timestamp: new Date().toLocaleTimeString(),
           },
           ...prev,
         ]);
       }
-    } else if (mode === 'polygon' && pts.length >= 3) {
-      const p = computePlanarPolygonMetrics(pts);
-      setHistory((prev) => [
-        {
-          id: `m-${Date.now()}`,
-          mode,
-          label: `Polygon (${pts.length} pts): ${p.areaM2.toFixed(2)} m² (Perim ${p.perimeterM.toFixed(2)} m)`,
-          areaM2: Number(p.areaM2.toFixed(3)),
-          perimeterM: Number(p.perimeterM.toFixed(3)),
-          timestamp: new Date().toLocaleTimeString(),
-        },
-        ...prev,
-      ]);
     }
   }, []);
 
@@ -281,15 +360,12 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     }
     latestHomographyRef.current = null;
     hadMarkerRef.current = false;
-    hadHandRef.current = false;
-    smoother1Ref.current.reset();
-    smoother2Ref.current.reset();
-    gestureSmRef.current.reset();
+    dualTrackerRef.current.reset();
     setCameraActive(false);
     setTrackingState('IDLE');
-    setHandState('IDLE');
-    setActiveGesture('NONE');
-    setHandConfidence(0);
+    setDualHandStatus('NO HANDS DETECTED');
+    setLeftInfo({ detected: false, gesture: 'NONE', conf: 0 });
+    setRightInfo({ detected: false, gesture: 'NONE', conf: 0 });
     setReprojErrorPx(null);
   }, []);
 
@@ -310,14 +386,13 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
           },
           runningMode: 'VIDEO',
           numHands: 2,
-          minHandDetectionConfidence: 0.55,
-          minHandPresenceConfidence: 0.55,
-          minTrackingConfidence: 0.55,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
         });
         setHandDelegate('GPU');
         return hl;
       } catch {
-        // CPU fallback if GPU WebGL delegate fails
         const hl = await HandLandmarker.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: '/mediapipe/hand_landmarker.task',
@@ -325,9 +400,9 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
           },
           runningMode: 'VIDEO',
           numHands: 2,
-          minHandDetectionConfidence: 0.55,
-          minHandPresenceConfidence: 0.55,
-          minTrackingConfidence: 0.55,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
         });
         setHandDelegate('CPU');
         return hl;
@@ -341,8 +416,10 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     (
       corners: Point2D[] | null,
       homography: HomographyResult | null,
-      handsImg: Array<{ points: Point2D[]; gesture: GestureType }>,
-      cursorPts: Point2D[]
+      dual: DualHandFrameResult | null,
+      vw: number,
+      vh: number,
+      nowMs: number
     ) => {
       const canvas = overlayRef.current;
       if (!canvas) return;
@@ -372,89 +449,194 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
         });
       }
 
-      // 2. Stored Calibrated Measurement Points & Dynamic Dimension Line
-      if (homography?.valid && pointsMmRef.current.length > 0) {
-        const imgPts = pointsMmRef.current
+      // 2. Stored Calibrated Measurement Points & Polygon / Dimension Overlay
+      const ptsMm = pointsMmRef.current;
+      const mode = measureModeRef.current;
+      const unit = displayUnitRef.current;
+      let activeCursorImg: Point2D | null = null;
+
+      if (dual) {
+        const primaryHand = dual.right.detected ? dual.right : dual.left.detected ? dual.left : null;
+        if (primaryHand?.cursorNorm) {
+          activeCursorImg = normalizedLandmarkToImageCoords(
+            primaryHand.cursorNorm,
+            vw,
+            vh,
+            mirrorRef.current
+          );
+        }
+      }
+
+      if (homography?.valid && ptsMm.length > 0) {
+        const imgPts = ptsMm
           .map((pm) => applyHomography(homography.planeToImage, pm))
           .filter((p): p is Point2D => p !== null);
 
         if (imgPts.length > 0) {
+          const isClosedPoly =
+            (mode === 'four_point_area' && imgPts.length === 4) ||
+            (mode === 'polygon' && imgPts.length >= 3);
+
+          // Polygon fill & border
           ctx.strokeStyle = '#2514ED';
           ctx.lineWidth = 2.5;
           ctx.beginPath();
           ctx.moveTo(imgPts[0].x, imgPts[0].y);
           for (let i = 1; i < imgPts.length; i++) ctx.lineTo(imgPts[i].x, imgPts[i].y);
-          if ((measureModeRef.current === 'polygon' || measureModeRef.current === 'rectangle') && imgPts.length >= 3) {
+          if (isClosedPoly) {
             ctx.closePath();
-            ctx.fillStyle = 'rgba(37, 20, 237, 0.18)';
+            ctx.fillStyle = 'rgba(37, 20, 237, 0.25)';
             ctx.fill();
           }
           ctx.stroke();
 
-          // Floating label for 2-point distance
-          if ((measureModeRef.current === 'distance' || measureModeRef.current === 'room') && imgPts.length >= 2) {
-            const distMm = computePlanarDistanceMm(pointsMmRef.current[0], pointsMmRef.current[1]);
-            const midX = (imgPts[0].x + imgPts[1].x) / 2;
-            const midY = (imgPts[0].y + imgPts[1].y) / 2;
-            const label = `${(distMm / 1000).toFixed(3)}m / ${(distMm / 10).toFixed(1)}cm`;
-            ctx.fillStyle = 'rgba(8, 8, 12, 0.85)';
-            ctx.fillRect(midX - 58, midY - 22, 116, 18);
-            ctx.fillStyle = '#E7E8EF';
-            ctx.font = '11px monospace';
-            ctx.fillText(label, midX - 52, midY - 9);
+          // Live preview edge from last captured point to active fingertip cursor
+          if (!isClosedPoly && !frozenRef.current && activeCursorImg && imgPts.length > 0) {
+            const lastImg = imgPts[imgPts.length - 1];
+            ctx.save();
+            ctx.setLineDash([6, 4]);
+            ctx.strokeStyle = 'rgba(231, 232, 239, 0.75)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(lastImg.x, lastImg.y);
+            ctx.lineTo(activeCursorImg.x, activeCursorImg.y);
+            ctx.stroke();
+            ctx.restore();
           }
 
+          // Edge length labels
+          const edgeCount = isClosedPoly ? imgPts.length : imgPts.length - 1;
+          for (let i = 0; i < edgeCount; i++) {
+            const j = (i + 1) % imgPts.length;
+            const dMm = computePlanarDistanceMm(ptsMm[i], ptsMm[j]);
+            const mx = (imgPts[i].x + imgPts[j].x) / 2;
+            const my = (imgPts[i].y + imgPts[j].y) / 2;
+            const txt = formatLength(dMm, unit);
+            ctx.fillStyle = 'rgba(8, 8, 12, 0.85)';
+            ctx.fillRect(mx - 32, my - 10, 64, 16);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.font = '10px monospace';
+            ctx.fillText(txt, mx - 26, my + 2);
+          }
+
+          // Centroid floating area label
+          if (isClosedPoly) {
+            const poly = analyzePolygonMm(ptsMm);
+            if (poly.valid) {
+              const centImg = applyHomography(homography.planeToImage, poly.centroidMm);
+              if (centImg) {
+                const areaTxt = formatArea(poly.areaM2, unit);
+                ctx.fillStyle = 'rgba(8, 8, 12, 0.9)';
+                ctx.strokeStyle = '#2514ED';
+                ctx.lineWidth = 1.5;
+                ctx.fillRect(centImg.x - 55, centImg.y - 14, 110, 24);
+                ctx.strokeRect(centImg.x - 55, centImg.y - 14, 110, 24);
+                ctx.fillStyle = '#FFFFFF';
+                ctx.font = 'bold 12px monospace';
+                ctx.fillText(areaTxt, centImg.x - 42, centImg.y + 2);
+              }
+            }
+          }
+
+          // Endpoint markers A, B, C, D...
+          const pointLabels = ['A', 'B', 'C', 'D'];
+          const pulseActive = nowMs < pulseUntilRef.current;
           imgPts.forEach((pt, idx) => {
+            if (pulseActive && idx === imgPts.length - 1) {
+              ctx.strokeStyle = 'rgba(34, 211, 238, 0.7)';
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, 14, 0, Math.PI * 2);
+              ctx.stroke();
+            }
             ctx.fillStyle = '#FFFFFF';
             ctx.beginPath();
-            ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
+            ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
             ctx.fill();
-            ctx.strokeStyle = '#2514ED';
+            ctx.strokeStyle = '#22D3EE';
             ctx.lineWidth = 2;
             ctx.stroke();
-            ctx.fillStyle = '#E7E8EF';
-            ctx.font = '11px monospace';
-            ctx.fillText(`P${idx + 1}`, pt.x + 7, pt.y - 6);
+
+            const lbl = pointLabels[idx] ?? `P${idx + 1}`;
+            ctx.fillStyle = '#FFFFFF';
+            ctx.font = 'bold 12px monospace';
+            ctx.fillText(lbl, pt.x + 9, pt.y - 7);
           });
         }
       }
 
-      // 3. Hand Skeleton & Index Fingertip Cursor(s)
-      if (showSkeletonRef.current) {
-        handsImg.forEach((hand) => {
-          ctx.strokeStyle = hand.gesture === 'PINCH' ? '#34D399' : 'rgba(231, 232, 239, 0.65)';
-          ctx.lineWidth = 1.5;
-          HAND_CONNECTIONS.forEach(([a, b]) => {
-            const pa = hand.points[a];
-            const pb = hand.points[b];
-            if (!pa || !pb) return;
+      // 3. Dual-Hand Skeletons & Distinguishable Cursors (Left = Cyan, Right = Violet)
+      if (dual) {
+        const handsToRender: Array<{ hand: DualHandFrameResult['left']; color: string; label: string }> = [
+          { hand: dual.left, color: '#22D3EE', label: 'L' },
+          { hand: dual.right, color: '#A78BFA', label: 'R' },
+        ];
+
+        handsToRender.forEach(({ hand, color, label }) => {
+          if (!hand.detected) return;
+          const imgPts = hand.landmarks.map((lm) =>
+            normalizedLandmarkToImageCoords(lm, vw, vh, mirrorRef.current)
+          );
+
+          if (showSkeletonRef.current) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.5;
+            HAND_CONNECTIONS.forEach(([a, b]) => {
+              const pa = imgPts[a];
+              const pb = imgPts[b];
+              if (!pa || !pb) return;
+              ctx.beginPath();
+              ctx.moveTo(pa.x, pa.y);
+              ctx.lineTo(pb.x, pb.y);
+              ctx.stroke();
+            });
+            imgPts.forEach((pt, idx) => {
+              ctx.fillStyle = idx === 8 || idx === 4 ? '#FFFFFF' : color;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, idx === 8 ? 5 : 2.5, 0, Math.PI * 2);
+              ctx.fill();
+            });
+          }
+
+          const tip = imgPts[8];
+          if (tip) {
+            ctx.strokeStyle = hand.gesture === 'PINCH' ? '#34D399' : color;
+            ctx.lineWidth = 2.5;
             ctx.beginPath();
-            ctx.moveTo(pa.x, pa.y);
-            ctx.lineTo(pb.x, pb.y);
+            ctx.arc(tip.x, tip.y, hand.gesture === 'PINCH' ? 12 : 9, 0, Math.PI * 2);
             ctx.stroke();
-          });
-          hand.points.forEach((pt, idx) => {
-            ctx.fillStyle = idx === 8 || idx === 4 ? '#2514ED' : '#E7E8EF';
-            ctx.beginPath();
-            ctx.arc(pt.x, pt.y, idx === 8 ? 5 : 2.5, 0, Math.PI * 2);
-            ctx.fill();
-          });
+            ctx.fillStyle = color;
+            ctx.font = 'bold 10px monospace';
+            ctx.fillText(label, tip.x + 12, tip.y + 4);
+          }
         });
       }
-
-      cursorPts.forEach((cPt, idx) => {
-        ctx.strokeStyle = '#34D399';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.arc(cPt.x, cPt.y, 10, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.fillStyle = '#34D399';
-        ctx.font = '10px monospace';
-        ctx.fillText(idx === 0 ? 'CURSOR' : 'CURSOR 2', cPt.x + 12, cPt.y + 4);
-      });
     },
     []
   );
+
+  const capturePointFromImageCoord = useCallback((imgPt: Point2D, nowMs: number) => {
+    const hom = latestHomographyRef.current;
+    if (!hom?.valid || frozenRef.current) return;
+    const planePt = applyHomography(hom.imageToPlane, imgPt);
+    if (!planePt) return;
+
+    setPointsMm((prev) => {
+      const mode = measureModeRef.current;
+      // Prevent duplicate points (< 5 mm)
+      if (prev.some((existing) => computePlanarDistanceMm(existing, planePt) < 5)) {
+        return prev;
+      }
+      pulseUntilRef.current = nowMs + 350;
+      if ((mode === 'distance' || mode === 'room') && prev.length >= 2) {
+        return [planePt];
+      }
+      if (mode === 'four_point_area' && prev.length >= 4) {
+        return prev; // Wait for Reset/Undo once 4/4 points are captured
+      }
+      return [...prev, planePt];
+    });
+  }, []);
 
   const startCamera = async () => {
     setCameraError(null);
@@ -467,8 +649,8 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     try {
       const constraints: MediaStreamConstraints = {
         video: selectedDeviceId
-          ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
-          : { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } },
+          ? { deviceId: { exact: selectedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+          : { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       };
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
@@ -489,7 +671,6 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
         overlayRef.current.height = vh;
       }
 
-      // Initialize local ARToolKit5 & MediaPipe HandLandmarker in parallel
       const [arController, handLandmarker] = await Promise.all([
         ARController.initWithDimensions(vw, vh, '/ar/camera_para.dat'),
         initHandLandmarker(),
@@ -499,7 +680,6 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
       handLandmarkerRef.current = handLandmarker;
 
       const hiroId = await arController.loadMarker('/ar/patt.hiro');
-
       let frameHiroCorners: Point2D[] | null = null;
       arController.addEventListener('getMarker', (ev: any) => {
         const marker = ev?.data?.marker;
@@ -513,10 +693,12 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
 
       setCameraActive(true);
       setTrackingState('CALIBRATION REQUIRED');
-      setHandState(handEnabledRef.current && handLandmarker ? 'SEARCHING FOR HAND' : 'IDLE');
+      setDualHandStatus('NO HANDS DETECTED');
 
       let lastVideoTime = -1;
       let lastHandRunMs = 0;
+      let lastStatusSnapshot = '';
+      let lastDualResult: DualHandFrameResult | null = null;
 
       const tick = () => {
         animIdRef.current = requestAnimationFrame(tick);
@@ -526,7 +708,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
         let activeCorners: Point2D[] | null = null;
         let hom: HomographyResult | null = null;
 
-        // 1. Calibration / Marker Tracking
+        // 1. Planar Calibration
         if (calibModeRef.current === 'hiro') {
           frameHiroCorners = null;
           try {
@@ -551,7 +733,6 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
             setTrackingState(hadMarkerRef.current ? 'TRACKING LOST' : 'CALIBRATION REQUIRED');
           }
         } else {
-          // Manual 4-corner rectangle calibration (e.g., A4 sheet)
           activeCorners = manualCornersRef.current;
           if (manualCornersRef.current.length === 4) {
             hom = computeRectangularHomography(
@@ -573,90 +754,77 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
           }
         }
 
-        // 2. Hand Landmarker Inference (throttled ~30fps on new video frames)
-        const handsImg: Array<{ points: Point2D[]; gesture: GestureType }> = [];
-        const cursors: Point2D[] = [];
-
+        // 2. Dual-Hand Landmark & Gesture Tracking
         if (
           handEnabledRef.current &&
           handLandmarkerRef.current &&
           video.currentTime !== lastVideoTime &&
-          nowMs - lastHandRunMs >= 30
+          nowMs - lastHandRunMs >= 28
         ) {
           lastVideoTime = video.currentTime;
           lastHandRunMs = nowMs;
 
           try {
             const res = handLandmarkerRef.current.detectForVideo(video, nowMs);
-            if (res.landmarks && res.landmarks.length > 0) {
-              hadHandRef.current = true;
-              const conf = res.handednesses?.[0]?.[0]?.score ?? 0.9;
-              setHandConfidence(conf);
+            const dual = dualTrackerRef.current.update(
+              (res.landmarks ?? []) as HandLandmark[][],
+              res.handednesses,
+              mirrorRef.current,
+              nowMs
+            );
+            lastDualResult = dual;
 
-              const smoothed0 = smoother1Ref.current.smooth(res.landmarks[0] as HandLandmark[]);
-              const imgPts0 = smoothed0.map((lm) =>
-                normalizedLandmarkToImageCoords(lm, vw, vh, mirrorRef.current)
-              );
+            const snap = `${dual.status}|${dual.left.gesture}|${dual.right.gesture}`;
+            if (snap !== lastStatusSnapshot) {
+              lastStatusSnapshot = snap;
+              setDualHandStatus(dual.status);
+              setLeftInfo({
+                detected: dual.left.detected,
+                gesture: dual.left.gesture,
+                conf: dual.left.confidence,
+              });
+              setRightInfo({
+                detected: dual.right.detected,
+                gesture: dual.right.gesture,
+                conf: dual.right.confidence,
+              });
+            }
 
-              const ev0 = gestureSmRef.current.update(smoothed0, nowMs);
-              setActiveGesture(ev0.gesture);
-              setHandState(gestureEnabledRef.current ? 'GESTURE TRACKING ACTIVE' : 'HAND DETECTED');
-              handsImg.push({ points: imgPts0, gesture: ev0.gesture });
-
-              const tip0 = imgPts0[8];
-              if (tip0) cursors.push(tip0);
-
-              // Two-Hand Mode: simultaneous 2-fingertip live measurement
-              if (twoHandRef.current && res.landmarks.length >= 2 && hom?.valid) {
-                const smoothed1 = smoother2Ref.current.smooth(res.landmarks[1] as HandLandmark[]);
-                const imgPts1 = smoothed1.map((lm) =>
-                  normalizedLandmarkToImageCoords(lm, vw, vh, mirrorRef.current)
-                );
-                handsImg.push({ points: imgPts1, gesture: 'INDEX_POINTING' });
-                const tip1 = imgPts1[8];
-                if (tip0 && tip1) {
-                  cursors.push(tip1);
-                  const p0 = applyHomography(hom.imageToPlane, tip0);
-                  const p1 = applyHomography(hom.imageToPlane, tip1);
-                  if (p0 && p1) {
-                    setPointsMm([p0, p1]);
-                  }
+            if (gestureEnabledRef.current) {
+              // Deterministic simultaneous or single-hand pinch capture
+              dual.captureOrder.forEach((side: HandSide) => {
+                const hand = side === 'Left' ? dual.left : dual.right;
+                if (hand.cursorNorm) {
+                  const imgPt = normalizedLandmarkToImageCoords(
+                    hand.cursorNorm,
+                    vw,
+                    vh,
+                    mirrorRef.current
+                  );
+                  capturePointFromImageCoord(imgPt, nowMs);
                 }
-              } else if (gestureEnabledRef.current) {
-                if (ev0.action === 'CAPTURE_POINT' && hom?.valid && tip0) {
-                  const planePt = applyHomography(hom.imageToPlane, tip0);
-                  if (planePt) {
-                    setPointsMm((prev) => {
-                      const mode = measureModeRef.current;
-                      if ((mode === 'distance' || mode === 'room') && prev.length >= 2) {
-                        return [planePt];
-                      }
-                      if (mode === 'rectangle' && prev.length >= 4) {
-                        return [planePt];
-                      }
-                      return [...prev, planePt];
-                    });
-                  }
-                } else if (ev0.action === 'CONFIRM_MEASUREMENT') {
-                  confirmActiveMeasurement();
-                } else if (ev0.action === 'RESET_MEASUREMENT') {
-                  setPointsMm([]);
-                }
+              });
+
+              // Confirm / Reset from either hand
+              if (
+                dual.left.action === 'CONFIRM_MEASUREMENT' ||
+                dual.right.action === 'CONFIRM_MEASUREMENT'
+              ) {
+                confirmActiveMeasurement();
+              } else if (
+                dual.left.action === 'RESET_MEASUREMENT' ||
+                dual.right.action === 'RESET_MEASUREMENT'
+              ) {
+                setPointsMm([]);
+                setFrozen(false);
               }
-            } else {
-              smoother1Ref.current.reset();
-              smoother2Ref.current.reset();
-              gestureSmRef.current.reset();
-              setActiveGesture('NONE');
-              setHandConfidence(0);
-              setHandState(hadHandRef.current ? 'HAND TRACKING LOST' : 'SEARCHING FOR HAND');
             }
           } catch {
             // Ignore transient MediaPipe frame errors
           }
         }
 
-        drawFrameOverlay(activeCorners, hom, handsImg, cursors);
+        drawFrameOverlay(activeCorners, hom, lastDualResult, vw, vh, nowMs);
       };
 
       tick();
@@ -673,28 +841,37 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     const u = ((e.clientX - rect.left) / rect.width) * canvas.width;
     const v = ((e.clientY - rect.top) / rect.height) * canvas.height;
 
-    // Manual 4-corner calibration capture
     if (calibrationMode === 'manual_rect' && manualCornersPx.length < 4) {
       setManualCornersPx((prev) => [...prev, { x: u, y: v }]);
       return;
     }
 
-    const hom = latestHomographyRef.current;
-    if (!hom?.valid) return;
-    const planePt = applyHomography(hom.imageToPlane, { x: u, y: v });
-    if (!planePt) return;
-
-    if (measureMode === 'distance' || measureMode === 'room') {
-      setPointsMm((prev) => (prev.length >= 2 ? [planePt] : [...prev, planePt]));
-    } else if (measureMode === 'rectangle') {
-      setPointsMm((prev) => (prev.length >= 4 ? [planePt] : [...prev, planePt]));
-    } else {
-      setPointsMm((prev) => [...prev, planePt]);
-    }
+    capturePointFromImageCoord({ x: u, y: v }, performance.now());
   };
 
-  // Room & Material Estimator Calculations
-  const roomMetrics = useMemo(() => computeRoomMetrics(room), [room]);
+  const handleResetPoints = () => {
+    setPointsMm([]);
+    setFrozen(false);
+  };
+
+  const handleUndoPoint = () => {
+    setFrozen(false);
+    setPointsMm((prev) => prev.slice(0, -1));
+  };
+
+  // Room & Material Estimator Calculations (supports direct polygon area override!)
+  const roomMetrics = useMemo(() => {
+    const base = computeRoomMetrics(room);
+    if (overrideFloorAreaM2 !== null && overrideFloorAreaM2 > 0) {
+      return {
+        ...base,
+        floorAreaM2: overrideFloorAreaM2,
+        volumeM3: overrideFloorAreaM2 * room.heightM,
+      };
+    }
+    return base;
+  }, [room, overrideFloorAreaM2]);
+
   const tileEstimate = useMemo(
     () => estimateFlooringTiles(roomMetrics.floorAreaM2, tileSpec),
     [roomMetrics.floorAreaM2, tileSpec]
@@ -704,8 +881,15 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     [roomMetrics.wallAreaM2, paintSpec]
   );
   const concreteEstimate = useMemo(
-    () => estimateConcrete(room.lengthM, room.widthM, concreteSpec),
-    [room.lengthM, room.widthM, concreteSpec]
+    () =>
+      overrideFloorAreaM2 !== null && overrideFloorAreaM2 > 0
+        ? {
+            volumeM3: overrideFloorAreaM2 * (concreteSpec.slabThicknessMm / 1000),
+            estimatedCost:
+              overrideFloorAreaM2 * (concreteSpec.slabThicknessMm / 1000) * concreteSpec.pricePerM3,
+          }
+        : estimateConcrete(room.lengthM, room.widthM, concreteSpec),
+    [overrideFloorAreaM2, room.lengthM, room.widthM, concreteSpec]
   );
 
   const activeRequiredCoverage = useMemo(() => {
@@ -749,17 +933,35 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
     };
   }, [milpResult, suppliers, activeRequiredCoverage]);
 
+  const handleUseMeasuredArea = () => {
+    if (polygonAnalysis?.valid) {
+      setOverrideFloorAreaM2(Number(polygonAnalysis.areaM2.toFixed(4)));
+      if (polygonAnalysis.rectangleFit?.valid) {
+        setRoom((r) => ({
+          ...r,
+          lengthM: Number(polygonAnalysis.rectangleFit!.lengthM.toFixed(3)),
+          widthM: Number(polygonAnalysis.rectangleFit!.widthM.toFixed(3)),
+          lengthSource: 'CAMERA',
+          widthSource: 'CAMERA',
+        }));
+      }
+      if (isFullscreenAR) {
+        exitFullscreenAR();
+      }
+    }
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6 font-sans">
-      {/* Header & Status Badges */}
+      {/* Header & Operational Status Badges */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-graphite-border pb-5">
         <div>
           <div className="flex items-center gap-2 text-[11px] font-mono text-ash uppercase tracking-widest mb-1">
             <Hand className="w-3.5 h-3.5 text-electric" />
-            <span>VØRTEX Spatial · Gesture-Controlled AR Measurement &amp; Construction MILP</span>
+            <span>VØRTEX Spatial · Fullscreen Dual-Hand AR &amp; Polygon Measurement</span>
           </div>
           <h1 className="text-2xl font-display font-bold text-silver tracking-tight">
-            SPATIAL LAB — Hands-Free AR Measurement &amp; Estimator
+            SPATIAL LAB — Dual-Hand Gesture AR &amp; Estimator
           </h1>
         </div>
 
@@ -784,20 +986,17 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
             {trackingState === 'IDLE' ? 'CALIBRATION REQUIRED' : trackingState}
           </span>
 
-          {handTrackingEnabled && (
-            <span
-              className={`px-2 py-1 border ${
-                handState === 'GESTURE TRACKING ACTIVE' || handState === 'HAND DETECTED'
-                  ? 'bg-emerald-950/60 border-emerald-700 text-emerald-300'
-                  : handState === 'HAND TRACKING LOST'
-                  ? 'bg-rose-950/50 border-rose-700 text-rose-300'
-                  : 'border-steel/40 text-ash'
-              }`}
-            >
-              {handState === 'IDLE' ? 'SEARCHING FOR HAND' : handState}
-              {handConfidence > 0 ? ` (${(handConfidence * 100).toFixed(0)}%)` : ''}
-            </span>
-          )}
+          <span
+            className={`px-2 py-1 border ${
+              dualHandStatus === '2 HANDS TRACKED'
+                ? 'bg-emerald-950/60 border-emerald-700 text-emerald-300'
+                : dualHandStatus !== 'NO HANDS DETECTED'
+                ? 'border-cyan-500/70 text-cyan-300'
+                : 'border-steel/40 text-ash'
+            }`}
+          >
+            {dualHandStatus}
+          </span>
 
           <span
             className={`px-2 py-1 border ${
@@ -808,21 +1007,15 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
           >
             {apiStatus === 'online' ? 'SOLVER CONNECTED' : 'SOLVER OFFLINE'}
           </span>
-
-          {milpResult?.status === 'OPTIMAL' && (
-            <span className="px-2 py-1 bg-emerald-950/60 border border-emerald-700 text-emerald-300">
-              OPTIMAL PLAN GENERATED
-            </span>
-          )}
         </div>
       </div>
 
       {/* Split-Screen Workspace */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-        {/* LEFT WORKSPACE: Webcam + Hand Gestures + Planar Calibration */}
+        {/* LEFT WORKSPACE: Camera & Fullscreen Host */}
         <div className="xl:col-span-7 space-y-4">
           <div className="p-4 bg-obsidian-surface border border-graphite-border rounded-sm space-y-3">
-            {/* Camera & Measurement Mode Controls */}
+            {/* Primary Action Bar */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 {!cameraActive ? (
@@ -845,28 +1038,19 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                 )}
 
                 <button
-                  onClick={() => setPointsMm((prev) => prev.slice(0, -1))}
-                  disabled={pointsMm.length === 0}
-                  className="px-2.5 py-2 border border-graphite-border hover:border-steel disabled:opacity-40 text-ash hover:text-chrome font-mono text-xs uppercase rounded-sm flex items-center gap-1"
+                  onClick={enterFullscreenAR}
+                  className="px-3.5 py-2 bg-graphite hover:bg-graphite-light border border-electric text-chrome font-mono text-xs uppercase rounded-sm flex items-center gap-1.5"
                 >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  <span>Undo</span>
-                </button>
-
-                <button
-                  onClick={() => setPointsMm([])}
-                  className="px-2.5 py-2 border border-graphite-border hover:border-steel text-ash hover:text-chrome font-mono text-xs uppercase rounded-sm flex items-center gap-1"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset</span>
+                  <Maximize2 className="w-3.5 h-3.5 text-electric" />
+                  <span>LAUNCH GESTURE AR</span>
                 </button>
               </div>
 
-              {/* 4 Measurement Modes */}
+              {/* Measurement Modes */}
               <div className="flex flex-wrap items-center gap-1 font-mono text-[11px]">
                 {([
                   { id: 'distance', label: 'Distance', icon: Ruler },
-                  { id: 'rectangle', label: 'Rectangle', icon: Square },
+                  { id: 'four_point_area', label: 'FOUR-POINT AREA', icon: Square },
                   { id: 'polygon', label: 'Polygon', icon: Pentagon },
                   { id: 'room', label: 'Room', icon: Home },
                 ] as const).map((m) => {
@@ -876,7 +1060,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                       key={m.id}
                       onClick={() => {
                         setMeasureMode(m.id);
-                        setPointsMm([]);
+                        handleResetPoints();
                       }}
                       className={`px-2 py-1.5 border rounded-sm flex items-center gap-1 ${
                         measureMode === m.id
@@ -892,8 +1076,8 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
               </div>
             </div>
 
-            {/* Hand Tracking & Gesture Controls Bar */}
-            <div className="flex flex-wrap items-center gap-2 pt-1 font-mono text-[11px]">
+            {/* Hand Tracking & Gesture Toggles */}
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
               <button
                 onClick={() => setHandTrackingEnabled((v) => !v)}
                 className={`px-2.5 py-1 border rounded-sm flex items-center gap-1 ${
@@ -932,18 +1116,20 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                 <span>Mirror: {mirrorVideo ? 'ON' : 'OFF'}</span>
               </button>
 
-              <button
-                onClick={() => setTwoHandMode((v) => !v)}
-                className={`px-2.5 py-1 border rounded-sm ${
-                  twoHandMode ? 'border-electric bg-electric/20 text-chrome' : 'border-graphite-border text-ash'
-                }`}
+              <select
+                value={displayUnit}
+                onChange={(e) => setDisplayUnit(e.target.value as DisplayUnit)}
+                className="px-2 py-1 bg-obsidian border border-graphite-border text-chrome rounded-sm"
               >
-                Two-Hand Mode: {twoHandMode ? 'ON' : 'OFF'}
-              </button>
+                <option value="m">Units: m / m²</option>
+                <option value="cm">Units: cm / cm²</option>
+                <option value="mm">Units: mm / mm²</option>
+                <option value="ft">Units: ft / ft²</option>
+              </select>
             </div>
 
-            {/* Calibration Mode Selector */}
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 font-mono text-xs pt-1">
+            {/* Calibration Row */}
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 font-mono text-xs">
               <div>
                 <label className="text-[10px] text-violet-muted uppercase block mb-1">Reference</label>
                 <select
@@ -974,7 +1160,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
               ) : (
                 <div className="grid grid-cols-2 gap-1">
                   <div>
-                    <label className="text-[10px] text-violet-muted uppercase block mb-1">Ref W (mm)</label>
+                    <label className="text-[10px] text-violet-muted uppercase block mb-1">Ref W</label>
                     <input
                       type="number"
                       value={rectRefWidthMm}
@@ -983,7 +1169,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                     />
                   </div>
                   <div>
-                    <label className="text-[10px] text-violet-muted uppercase block mb-1">Ref H (mm)</label>
+                    <label className="text-[10px] text-violet-muted uppercase block mb-1">Ref H</label>
                     <input
                       type="number"
                       value={rectRefHeightMm}
@@ -1010,13 +1196,13 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                 </select>
               </div>
 
-              <div className="flex items-end gap-1">
+              <div className="flex items-end">
                 {calibrationMode === 'manual_rect' ? (
                   <button
                     onClick={() => setManualCornersPx([])}
                     className="w-full px-2 py-1.5 bg-graphite border border-graphite-border text-chrome rounded-sm text-[11px] uppercase"
                   >
-                    Clear 4 Corners ({manualCornersPx.length}/4)
+                    Corners ({manualCornersPx.length}/4)
                   </button>
                 ) : (
                   <a
@@ -1038,8 +1224,15 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
               </div>
             )}
 
-            {/* Video + Overlay Canvas */}
-            <div className="relative h-[380px] bg-obsidian border border-graphite-border rounded-sm overflow-hidden flex items-center justify-center">
+            {/* FULLSCREEN-CAPABLE CAMERA VIEWPORT */}
+            <div
+              ref={fullscreenHostRef}
+              className={
+                isFullscreenAR
+                  ? 'fixed inset-0 z-[100] bg-obsidian flex items-center justify-center overflow-hidden'
+                  : 'relative h-[400px] bg-obsidian border border-graphite-border rounded-sm overflow-hidden flex items-center justify-center'
+              }
+            >
               <video
                 ref={videoRef}
                 playsInline
@@ -1055,125 +1248,250 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                   cameraActive ? 'cursor-crosshair' : 'pointer-events-none'
                 }`}
               />
-              {activeGesture !== 'NONE' && cameraActive && (
-                <div className="absolute top-3 left-3 px-2.5 py-1 bg-[#08080C]/85 border border-electric text-[11px] font-mono text-chrome">
-                  GESTURE: {activeGesture} {handDelegate !== 'NONE' ? `· ${handDelegate}` : ''}
-                </div>
+
+              {/* Fullscreen Translucent Dark HUD */}
+              {isFullscreenAR && (
+                <>
+                  {/* Top-Left HUD */}
+                  <div className="absolute top-4 left-4 bg-[#08080C]/80 backdrop-blur-sm border border-graphite-border px-3.5 py-2.5 rounded-sm font-mono text-[11px] space-y-1">
+                    <div className="text-chrome font-bold tracking-wider">VØRTEX SPATIAL AR</div>
+                    <div className="flex items-center gap-2 text-[10px]">
+                      <span className={cameraActive ? 'text-emerald-300' : 'text-amber-300'}>
+                        {cameraActive ? 'CAMERA ACTIVE' : 'CAMERA STANDBY'}
+                      </span>
+                      <span className="text-steel">·</span>
+                      <span className={trackingState === 'TRACKING ACTIVE' ? 'text-emerald-300' : 'text-amber-300'}>
+                        {trackingState === 'IDLE' ? 'CALIBRATION REQUIRED' : trackingState}
+                      </span>
+                    </div>
+                    {fourPointProgressLabel && (
+                      <div className="text-cyan-300 text-[10px]">{fourPointProgressLabel}</div>
+                    )}
+                  </div>
+
+                  {/* Top-Right HUD */}
+                  <div className="absolute top-4 right-4 flex flex-col items-end gap-2 font-mono text-[10px]">
+                    <div className="bg-[#08080C]/80 backdrop-blur-sm border border-graphite-border px-3 py-2 rounded-sm flex items-center gap-3">
+                      <span className={leftInfo.detected ? 'text-cyan-300' : 'text-ash'}>
+                        LEFT: {leftInfo.detected ? leftInfo.gesture : 'OFF'}
+                      </span>
+                      <span className="text-steel">|</span>
+                      <span className={rightInfo.detected ? 'text-violet-300' : 'text-ash'}>
+                        RIGHT: {rightInfo.detected ? rightInfo.gesture : 'OFF'}
+                      </span>
+                      <span className="text-steel">|</span>
+                      <span className="text-chrome">{dualHandStatus}</span>
+                    </div>
+
+                    <button
+                      onClick={exitFullscreenAR}
+                      className="px-3 py-1.5 bg-[#08080C]/85 hover:bg-rose-950 border border-rose-700 text-rose-200 rounded-sm uppercase flex items-center gap-1.5"
+                    >
+                      <Minimize2 className="w-3.5 h-3.5" />
+                      <span>Exit Fullscreen (Esc)</span>
+                    </button>
+                  </div>
+
+                  {/* Floating Polygon Result Panel in Fullscreen */}
+                  {polygonAnalysis?.valid && (
+                    <div className="absolute right-4 top-28 bg-[#08080C]/85 backdrop-blur-sm border border-electric p-3 rounded-sm font-mono text-[11px] w-64 space-y-2">
+                      <div className="text-chrome font-bold uppercase border-b border-graphite-border pb-1">
+                        Area Measurement
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-violet-muted">Area</span>
+                        <span className="text-chrome font-bold">{formatArea(polygonAnalysis.areaM2, displayUnit)}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-violet-muted">Perimeter</span>
+                        <span className="text-chrome">{formatLength(polygonAnalysis.perimeterM * 1000, displayUnit)}</span>
+                      </div>
+                      <div className="text-[10px] text-violet-muted">
+                        Edges: {polygonAnalysis.edgeLengthsMm.map((d) => formatLength(d, displayUnit)).join(' · ')}
+                      </div>
+                      <button
+                        onClick={handleUseMeasuredArea}
+                        className="w-full py-1.5 bg-electric hover:bg-electric-glow text-white rounded-sm uppercase text-[10px] font-semibold"
+                      >
+                        USE MEASURED AREA
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Bottom Fullscreen HUD */}
+                  <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-[#08080C]/85 backdrop-blur-sm border border-graphite-border px-3 py-2 rounded-sm flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                    {!cameraActive && (
+                      <button
+                        onClick={startCamera}
+                        className="px-2.5 py-1 bg-electric text-white rounded-sm uppercase"
+                      >
+                        Start Camera
+                      </button>
+                    )}
+                    <button
+                      onClick={() => { setMeasureMode('distance'); handleResetPoints(); }}
+                      className={`px-2 py-1 border rounded-sm ${measureMode === 'distance' ? 'border-electric text-chrome bg-graphite' : 'border-graphite-border text-ash'}`}
+                    >
+                      Distance
+                    </button>
+                    <button
+                      onClick={() => { setMeasureMode('four_point_area'); handleResetPoints(); }}
+                      className={`px-2 py-1 border rounded-sm ${measureMode === 'four_point_area' ? 'border-electric text-chrome bg-graphite' : 'border-graphite-border text-ash'}`}
+                    >
+                      4-Point Area
+                    </button>
+                    <button
+                      onClick={() => { setMeasureMode('polygon'); handleResetPoints(); }}
+                      className={`px-2 py-1 border rounded-sm ${measureMode === 'polygon' ? 'border-electric text-chrome bg-graphite' : 'border-graphite-border text-ash'}`}
+                    >
+                      Polygon
+                    </button>
+                    <button onClick={handleUndoPoint} className="px-2 py-1 border border-graphite-border text-ash hover:text-chrome rounded-sm">
+                      Undo
+                    </button>
+                    <button onClick={handleResetPoints} className="px-2 py-1 border border-graphite-border text-ash hover:text-chrome rounded-sm">
+                      Reset
+                    </button>
+                    <button onClick={confirmActiveMeasurement} className="px-2 py-1 border border-emerald-700 text-emerald-300 rounded-sm">
+                      Confirm
+                    </button>
+                    <select
+                      value={displayUnit}
+                      onChange={(e) => setDisplayUnit(e.target.value as DisplayUnit)}
+                      className="px-1.5 py-1 bg-obsidian border border-graphite-border text-chrome rounded-sm"
+                    >
+                      <option value="m">m</option>
+                      <option value="cm">cm</option>
+                      <option value="mm">mm</option>
+                      <option value="ft">ft</option>
+                    </select>
+                  </div>
+                </>
               )}
-              {!cameraActive && (
+
+              {!cameraActive && !isFullscreenAR && (
                 <div className="text-center p-6 font-mono text-xs space-y-2 max-w-md">
                   <Hand className="w-7 h-7 text-violet-muted mx-auto" />
                   <span className="text-chrome font-semibold uppercase block">
-                    Hands-Free Gesture AR Standby
+                    Dual-Hand Gesture AR Standby
                   </span>
                   <p className="text-violet-muted leading-relaxed">
-                    Click <strong>Start Camera</strong>. Place a Hiro marker (or click 4 corners of an A4 sheet) on the target plane, then pinch thumb + index finger to capture points.
+                    Click <strong>Start Camera</strong> and <strong>LAUNCH GESTURE AR</strong>. Pinch with either Left (cyan) or Right (violet) hand to place 4 points A → B → C → D on the calibrated plane.
                   </p>
                 </div>
               )}
             </div>
 
-            {/* Live Measurement Readout + Confirm + Gesture Guide */}
+            {/* Embedded Mode Results & Controls */}
             <div className="p-3 bg-obsidian border border-graphite-border rounded-sm font-mono text-xs space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                {distanceUnits ? (
-                  <div>
-                    <span className="text-[10px] text-violet-muted uppercase block">
-                      Live Planar Distance Estimate
-                    </span>
-                    <span className="text-chrome font-bold text-sm">
-                      {distanceUnits.m.toFixed(3)} m · {distanceUnits.cm.toFixed(1)} cm ·{' '}
-                      {distanceUnits.mm.toFixed(0)} mm · {distanceUnits.ft.toFixed(2)} ft
-                    </span>
-                  </div>
-                ) : rectangleMetrics ? (
-                  <div>
-                    <span className="text-[10px] text-violet-muted uppercase block">
-                      Rectangle Geometry ({rectangleMetrics.valid ? 'VALID' : 'INVALID'})
-                    </span>
-                    <span className="text-chrome font-bold text-sm">
-                      {rectangleMetrics.valid
-                        ? `${rectangleMetrics.lengthM.toFixed(3)}m × ${rectangleMetrics.widthM.toFixed(3)}m · Area: ${rectangleMetrics.areaM2.toFixed(3)} m²`
-                        : rectangleMetrics.reason}
-                    </span>
-                  </div>
-                ) : polygonMetrics ? (
-                  <div>
-                    <span className="text-[10px] text-violet-muted uppercase block">
-                      Polygon Estimate ({pointsMm.length} vertices)
-                    </span>
-                    <span className="text-chrome font-bold text-sm">
-                      Area: {polygonMetrics.areaM2.toFixed(3)} m² ({polygonMetrics.areaFt2.toFixed(2)} ft²) · Perim: {polygonMetrics.perimeterM.toFixed(3)} m
-                    </span>
-                  </div>
-                ) : (
-                  <span className="text-violet-muted text-[11px]">
-                    {trackingState === 'TRACKING ACTIVE'
-                      ? `Calibrated (err: ${reprojErrorPx?.toFixed(2) ?? '0.00'} px). Pinch or click to place points.`
-                      : 'Calibrate plane with Hiro marker or 4-corner reference before measuring.'}
-                  </span>
+                {fourPointProgressLabel && (
+                  <span className="text-cyan-300 text-[11px] font-semibold">{fourPointProgressLabel}</span>
                 )}
-
-                {(distanceUnits || rectangleMetrics?.valid || polygonMetrics) && (
+                <div className="flex items-center gap-1.5">
                   <button
-                    onClick={confirmActiveMeasurement}
-                    className="px-3 py-1.5 bg-emerald-950/70 hover:bg-emerald-900 border border-emerald-600 text-emerald-200 rounded-sm text-[11px] uppercase flex items-center gap-1"
+                    onClick={handleUndoPoint}
+                    disabled={pointsMm.length === 0}
+                    className="px-2 py-1 border border-graphite-border disabled:opacity-40 text-ash hover:text-chrome rounded-sm text-[11px]"
                   >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Confirm</span>
+                    Undo
                   </button>
-                )}
+                  <button
+                    onClick={handleResetPoints}
+                    className="px-2 py-1 border border-graphite-border text-ash hover:text-chrome rounded-sm text-[11px]"
+                  >
+                    Reset
+                  </button>
+                  {(distanceUnits || polygonAnalysis?.valid) && (
+                    <button
+                      onClick={confirmActiveMeasurement}
+                      className="px-2.5 py-1 bg-emerald-950/70 border border-emerald-600 text-emerald-200 rounded-sm text-[11px] flex items-center gap-1"
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>Confirm</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
+              {distanceUnits && (
+                <div className="text-chrome font-bold text-sm">
+                  {distanceUnits.m.toFixed(3)} m · {distanceUnits.cm.toFixed(1)} cm · {distanceUnits.mm.toFixed(0)} mm · {distanceUnits.ft.toFixed(2)} ft
+                </div>
+              )}
+
+              {polygonAnalysis && (
+                <div className="space-y-1.5 border-t border-graphite-border pt-2">
+                  {polygonAnalysis.valid ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-chrome font-bold text-sm block">
+                          Area: {formatArea(polygonAnalysis.areaM2, displayUnit)} · Perim:{' '}
+                          {formatLength(polygonAnalysis.perimeterM * 1000, displayUnit)}
+                        </span>
+                        <span className="text-[10px] text-violet-muted">
+                          Edges: {polygonAnalysis.edgeLengthsMm.map((d) => formatLength(d, displayUnit)).join(' · ')}
+                          {polygonAnalysis.rectangleFit?.valid
+                            ? ` · Rect: ${polygonAnalysis.rectangleFit.lengthM.toFixed(2)}m × ${polygonAnalysis.rectangleFit.widthM.toFixed(2)}m`
+                            : ''}
+                        </span>
+                      </div>
+                      <button
+                        onClick={handleUseMeasuredArea}
+                        className="px-3 py-1.5 bg-electric hover:bg-electric-glow text-white rounded-sm text-[11px] uppercase font-semibold"
+                      >
+                        USE MEASURED AREA
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-rose-300 text-[11px]">{polygonAnalysis.reason}</span>
+                  )}
+                </div>
+              )}
+
               <div className="text-[10px] text-violet-muted border-t border-graphite-border pt-1.5 flex flex-wrap gap-x-4 gap-y-1">
-                <span><strong>Index Point:</strong> Move Cursor</span>
-                <span><strong>Pinch:</strong> Capture Point</span>
+                <span><strong className="text-cyan-300">Left:</strong> Cyan</span>
+                <span><strong className="text-violet-300">Right:</strong> Violet</span>
+                <span><strong>Pinch:</strong> Place Point</span>
                 <span><strong>Open Palm (0.5s):</strong> Confirm</span>
-                <span><strong>Closed Fist (0.8s):</strong> Reset</span>
+                <span><strong>Fist (0.8s):</strong> Reset</span>
+                <span>{handDelegate !== 'NONE' ? `Delegate: ${handDelegate}` : ''}</span>
+                {reprojErrorPx !== null && (
+                  <span>Calib Err: {reprojErrorPx.toFixed(2)} px</span>
+                )}
               </div>
             </div>
 
-            {/* Confirmed Measurement History */}
             {history.length > 0 && (
               <div className="p-3 bg-obsidian border border-graphite-border rounded-sm font-mono text-[11px] space-y-1.5">
                 <span className="text-[10px] text-violet-muted uppercase block">
-                  Confirmed Measurements (Assign to Estimator)
+                  Confirmed Measurements
                 </span>
-                <div className="space-y-1 max-h-32 overflow-y-auto">
+                <div className="space-y-1 max-h-28 overflow-y-auto">
                   {history.map((item) => (
                     <div
                       key={item.id}
-                      className="flex flex-wrap items-center justify-between gap-2 bg-obsidian-surface border border-graphite-border px-2 py-1.5 rounded-sm"
+                      className="flex flex-wrap items-center justify-between gap-2 bg-obsidian-surface border border-graphite-border px-2 py-1 rounded-sm"
                     >
-                      <span className="text-chrome">
-                        [{item.mode.toUpperCase()}] {item.label}
-                      </span>
+                      <span className="text-chrome">[{item.mode.toUpperCase()}] {item.label}</span>
                       <div className="flex items-center gap-1">
+                        {item.areaM2 !== undefined && (
+                          <button
+                            onClick={() => setOverrideFloorAreaM2(item.areaM2!)}
+                            className="px-1.5 py-0.5 bg-electric text-white rounded-sm text-[10px]"
+                          >
+                            USE MEASURED AREA
+                          </button>
+                        )}
                         {item.lengthM !== undefined && (
-                          <>
-                            <button
-                              onClick={() =>
-                                setRoom((r) => ({ ...r, lengthM: item.lengthM!, lengthSource: 'CAMERA' }))
-                              }
-                              className="px-1.5 py-0.5 bg-electric/20 border border-electric text-chrome rounded-sm text-[10px]"
-                            >
-                              → Length
-                            </button>
-                            <button
-                              onClick={() =>
-                                setRoom((r) => ({ ...r, widthM: item.widthM ?? item.lengthM!, widthSource: 'CAMERA' }))
-                              }
-                              className="px-1.5 py-0.5 bg-electric/20 border border-electric text-chrome rounded-sm text-[10px]"
-                            >
-                              → Width
-                            </button>
-                            <button
-                              onClick={() => setRoom((r) => ({ ...r, heightM: item.lengthM! }))}
-                              className="px-1.5 py-0.5 border border-graphite-border text-ash hover:text-chrome rounded-sm text-[10px]"
-                            >
-                              → Height
-                            </button>
-                          </>
+                          <button
+                            onClick={() =>
+                              setRoom((r) => ({ ...r, lengthM: item.lengthM!, lengthSource: 'CAMERA' }))
+                            }
+                            className="px-1.5 py-0.5 bg-electric/20 border border-electric text-chrome rounded-sm text-[10px]"
+                          >
+                            → Length
+                          </button>
                         )}
                       </div>
                     </div>
@@ -1196,6 +1514,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                   setRoom(DEMO_ROOM_PRESET);
                   setTileSpec(DEMO_TILE_PRESET);
                   setSuppliers(DEMO_SUPPLIERS_PRESET);
+                  setOverrideFloorAreaM2(null);
                   setMaterialCategory('tiles');
                 }}
                 className="px-2.5 py-1 bg-graphite hover:bg-graphite-light border border-graphite-border text-chrome rounded-sm text-[10px] uppercase"
@@ -1203,6 +1522,20 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                 Load Demo Preset (5×4×3m)
               </button>
             </div>
+
+            {overrideFloorAreaM2 !== null && (
+              <div className="p-2 bg-electric/15 border border-electric rounded-sm flex items-center justify-between text-[11px]">
+                <span className="text-chrome">
+                  Using Measured Polygon Area: <strong>{overrideFloorAreaM2.toFixed(3)} m²</strong>
+                </span>
+                <button
+                  onClick={() => setOverrideFloorAreaM2(null)}
+                  className="text-ash hover:text-chrome underline text-[10px]"
+                >
+                  Clear Override
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-3 gap-2">
               <div>
@@ -1214,13 +1547,14 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                   step="0.1"
                   min={0.1}
                   value={room.lengthM}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setOverrideFloorAreaM2(null);
                     setRoom((r) => ({
                       ...r,
                       lengthM: Math.max(0.1, Number(e.target.value) || 0),
                       lengthSource: 'MANUAL',
-                    }))
-                  }
+                    }));
+                  }}
                   className="w-full px-2 py-1.5 bg-obsidian border border-graphite-border text-chrome rounded-sm"
                 />
               </div>
@@ -1233,13 +1567,14 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                   step="0.1"
                   min={0.1}
                   value={room.widthM}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    setOverrideFloorAreaM2(null);
                     setRoom((r) => ({
                       ...r,
                       widthM: Math.max(0.1, Number(e.target.value) || 0),
                       widthSource: 'MANUAL',
-                    }))
-                  }
+                    }));
+                  }}
                   className="w-full px-2 py-1.5 bg-obsidian border border-graphite-border text-chrome rounded-sm"
                 />
               </div>
@@ -1325,7 +1660,7 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                     Est. Tiles: <strong>{tileEstimate.estimatedTiles}</strong> (Coverage:{' '}
                     <strong>{tileEstimate.requiredCoverageM2.toFixed(2)} m²</strong>)
                   </span>
-                  <span className="text-violet-muted">Area-based preliminary estimate</span>
+                  <span className="text-violet-muted">Est. ${tileEstimate.estimatedCost.toFixed(2)}</span>
                 </div>
               </div>
             )}
@@ -1374,12 +1709,8 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                   </div>
                 </div>
                 <div className="text-[11px] text-chrome pt-1 flex justify-between">
-                  <span>
-                    Net Wall: <strong>{paintEstimate.netWallAreaM2.toFixed(2)} m²</strong>
-                  </span>
-                  <span>
-                    Required: <strong>{paintEstimate.requiredLitres.toFixed(2)} L</strong>
-                  </span>
+                  <span>Net Wall: <strong>{paintEstimate.netWallAreaM2.toFixed(2)} m²</strong></span>
+                  <span>Required: <strong>{paintEstimate.requiredLitres.toFixed(2)} L</strong></span>
                 </div>
               </div>
             )}
@@ -1416,12 +1747,8 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
                   </div>
                 </div>
                 <div className="text-[11px] text-chrome pt-1 flex justify-between">
-                  <span>
-                    Volume: <strong>{concreteEstimate.volumeM3.toFixed(3)} m³</strong>
-                  </span>
-                  <span>
-                    Est. Cost: <strong>${concreteEstimate.estimatedCost.toFixed(2)}</strong>
-                  </span>
+                  <span>Volume: <strong>{concreteEstimate.volumeM3.toFixed(3)} m³</strong></span>
+                  <span>Est. Cost: <strong>${concreteEstimate.estimatedCost.toFixed(2)}</strong></span>
                 </div>
               </div>
             )}
@@ -1568,7 +1895,9 @@ export const SpatialLab: React.FC<SpatialLabProps> = ({ apiStatus }) => {
             </div>
             <div className="space-y-1.5 text-[11px]">
               <div className="flex justify-between">
-                <span className="text-violet-muted">Floor Area</span>
+                <span className="text-violet-muted">
+                  Floor Area {overrideFloorAreaM2 !== null ? '(Measured Polygon)' : ''}
+                </span>
                 <span className="text-chrome font-semibold">{roomMetrics.floorAreaM2.toFixed(2)} m²</span>
               </div>
               <div className="flex justify-between">
