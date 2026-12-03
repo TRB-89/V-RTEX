@@ -12,7 +12,7 @@
 ## 1. Architecture & Dependency Isolation
 
 - **Marker Tracking Engine:** `@ar-js-org/artoolkit5-js@0.3.2` (`ARController.initWithDimensions`, `loadMarker`, `getCameraMatrix`, `process`). Chosen over `@ar-js-org/ar.js` because `@ar-js-org/ar.js` pulls in `aframe@^1.6.0` and `three@^0.164.0`, which would conflict with `three@0.186.1` and `@react-three/fiber@9.8.2`.
-- **Renderer Isolation:** `web/src/components/WebcamARView.tsx` creates an isolated `THREE.WebGLRenderer({ alpha: true, antialias: true })` overlaid on a local `<video>` element, completely separate from React Three Fiber.
+- **Renderer Isolation:** [WebcamARView.tsx](file:///c:/Users/TRB/modified%20mindspace%20sdg/CrediAI/vortex/web/src/components/WebcamARView.tsx) creates an isolated `THREE.WebGLRenderer({ alpha: true, antialias: true })` overlaid on a local `<video>` element, completely separate from React Three Fiber.
 - **Offline Bundled Assets (Zero External CDNs):**
   - `web/public/ar/camera_para.dat`
   - `web/public/ar/patt.hiro`
@@ -22,7 +22,7 @@
 
 ## 2. Implemented Features
 
-- **Separate Capability Indicators (`web/src/components/XRLab.tsx`):**
+- **Separate Capability Indicators ([XRLab.tsx](file:///c:/Users/TRB/modified%20mindspace%20sdg/CrediAI/vortex/web/src/components/XRLab.tsx)):**
   - Immersive AR (`AR Supported` / `XR Unavailable`)
   - Immersive VR (`VR Supported` / `XR Unavailable`)
   - Webcam AR (`Webcam AR Available` / `Webcam AR Unavailable`) — remains available even when WebXR reports `XR UNAVAILABLE`.
@@ -50,3 +50,4 @@
   - Webcam permission denied (`NotAllowedError`): **Handled cleanly, 0 page errors**.
   - Existing LP solver regression (`OPTIMAL`, `36`): **PASS**.
 - **Physical Laptop Camera & Printed Marker Verification:** **Pending** real-world test with an actual laptop webcam and printed/phone Hiro marker on `https://vortex-2q77upd0v-tarun-r.vercel.app` (or local `.\start-vortex.ps1`).
+
