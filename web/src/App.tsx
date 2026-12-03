@@ -16,6 +16,9 @@ const GpuPerformanceLab = lazy(() =>
 const XRLab = lazy(() =>
   import('./components/XRLab').then((m) => ({ default: m.XRLab }))
 );
+const SpatialLab = lazy(() =>
+  import('./components/SpatialLab').then((m) => ({ default: m.SpatialLab }))
+);
 import type { 
   SolverResult, 
   ProblemPreset, 
@@ -29,7 +32,7 @@ import {
 } from './api/client';
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'workspace' | 'matrix' | 'convergence' | 'benchmarks' | 'xr' | 'spatial'>('overview');
   const [capabilities, setCapabilities] = useState<ApiCapabilitiesResponse | null>(null);
   const [health, setHealth] = useState<ApiHealthResponse | null>(null);
   const [apiStatus, setApiStatus] = useState<'checking' | 'online' | 'offline'>('checking');
@@ -182,6 +185,14 @@ export const App: React.FC = () => {
                 activeResult={activeResult}
                 reducedMotion={reducedMotion}
               />
+            </Suspense>
+          </div>
+        )}
+
+        {activeTab === 'spatial' && (
+          <div className="pt-14">
+            <Suspense fallback={<div className="p-8 text-xs font-mono text-ash">Loading Spatial Lab...</div>}>
+              <SpatialLab apiStatus={apiStatus} />
             </Suspense>
           </div>
         )}
