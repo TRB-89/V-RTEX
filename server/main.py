@@ -102,13 +102,20 @@ else:
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "https://vortex-eta-wheat.vercel.app",
+        "https://vortex-305djzg5v-tarun-r.vercel.app",
         "https://v-rtex-three.vercel.app",
     ]
     ALLOW_CREDENTIALS = True
 
+# Strictly authorize this project's Vercel preview deployments without wildcard '*'
+VERCEL_PREVIEW_ORIGIN_REGEX = (
+    None if ENV_ORIGINS.strip() == "*" else r"^https://vortex-[a-z0-9-]+-tarun-r\.vercel\.app$"
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=VERCEL_PREVIEW_ORIGIN_REGEX,
     allow_credentials=ALLOW_CREDENTIALS,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "Accept"],
